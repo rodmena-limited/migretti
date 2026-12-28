@@ -1,7 +1,7 @@
 import os
 from urllib.parse import urlsplit
 
-from _harness import run
+from _harness import run, tls_settings
 
 
 def check(p, expect):
@@ -65,10 +65,11 @@ def check(p, expect):
     r = p.mg("apply", env={"MG_DATABASE_URL": None})
     expect("without that variable the command stops", r.returncode == 1 and p.relation("a") is None, r)
     parts = urlsplit(p.url)
+    tls = "".join(f"  {key}: '{value}'\n" for key, value in tls_settings().items())
     p.write(
         "mg.yaml",
         f"database:\n  host: {parts.hostname}\n  port: {parts.port}\n  user: {parts.username}\n"
-        f"  password: {parts.password}\n  dbname: ${{TARGET}}\n",
+        f"  password: {parts.password}\n  dbname: ${{TARGET}}\n{tls}",
     )
     half = {"MG_DATABASE_URL": None, "MG_DB_NAME": p.db_name}
     r = p.mg("apply", env=half)

@@ -1,6 +1,6 @@
 from urllib.parse import urlsplit
 
-from _harness import run
+from _harness import run, tls_settings
 
 
 def check(p, expect):
@@ -9,7 +9,7 @@ def check(p, expect):
         f"host: {parts.hostname}, port: {parts.port}, user: {parts.username}, "
         f"password: {parts.password}, dbname: {p.db_name}"
     )
-    tls = ", sslmode: require" if "sslmode=require" in parts.query else ""
+    tls = "".join(f", {key}: '{value}'" for key, value in tls_settings().items())
     p.migration("0001_a.sql", "CREATE TABLE a (id int);", "DROP TABLE a;")
     p.write(
         "mg.yaml",

@@ -6,7 +6,7 @@ import sys
 import tempfile
 import uuid
 from contextlib import contextmanager
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import psycopg
 from psycopg import sql
@@ -22,6 +22,11 @@ def database_url(name, user=None, password=None, query=""):
         netloc = f"{user}:{password}@{netloc.rsplit('@', 1)[-1]}"
     merged = "&".join(x for x in (parts.query, query) if x)
     return urlunsplit((parts.scheme, netloc, f"/{name}", merged, ""))
+
+
+def tls_settings():
+    query = parse_qsl(urlsplit(ADMIN_URL).query)
+    return {key: value for key, value in query if key.startswith("ssl")}
 
 
 class Project:

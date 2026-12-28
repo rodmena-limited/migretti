@@ -1,16 +1,17 @@
 import uuid
 
-from _harness import run
+from _harness import run, tls_settings
 
 
 def check(p, expect):
     base = p.url.rsplit("@", 1)[-1]
     host, port = base.split("/")[0].split(":")
+    tls = "".join(f"  {key}: '{value}'\n" for key, value in tls_settings().items())
     p.migration("0001_a.sql", "SELECT 1;")
     p.write(
         "mg.yaml",
         f"database:\n  host: {host}\n  port: {port}\n  user: ${{PROBE_USER}}\n"
-        f"  password: ${{PROBE_PASSWORD}}\n  dbname: {p.db_name}\n",
+        f"  password: ${{PROBE_PASSWORD}}\n  dbname: {p.db_name}\n{tls}",
     )
     for password in ("plain1", "0123", "1_000", "yes", "abc #def", "a: Secr3t", "@x", "'q\"", "*star"):
         role = f"probe_{uuid.uuid4().hex[:8]}"
