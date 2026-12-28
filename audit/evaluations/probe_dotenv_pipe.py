@@ -32,6 +32,23 @@ def check(p, expect):
     thread.join(5)
     os.close(fd)
 
+    p.write("mg.yaml", f"database:\n  conninfo: {p.url}\n")
+
+    def close_without_data():
+        with open(path, "w"):
+            time.sleep(0.2)
+
+    thread = threading.Thread(target=close_without_data, daemon=True)
+    thread.start()
+    r = p.mg("status", env={"MG_DATABASE_URL": None}, timeout=40)
+    thread.join(5)
+    expect(
+        "a pipe that is closed without data stops the command",
+        r.returncode == 1 and f"Cannot read {path}" in r.stdout and "without data" in r.stdout,
+        r,
+    )
+    p.write("mg.yaml", "database:\n  host: 127.0.0.1\n  port: 1\n")
+
     start = time.monotonic()
     r = p.mg("status", env={"MG_DATABASE_URL": None}, timeout=40)
     seconds = time.monotonic() - start

@@ -20,6 +20,8 @@ for step in sys.argv[1:]:
         os.environ[name] = content
     elif action == "unset":
         os.environ.pop(value)
+    elif action == "cd":
+        os.chdir(value)
     elif action == "mg":
         sys.argv = ["mg", *value.split()]
         main()
@@ -43,9 +45,15 @@ def check(p, expect):
             ).fetchall()
         return [row[0] for row in rows]
 
+    def step(text):
+        action, _, value = text.partition("=")
+        if action == "cd":
+            return f"cd={p.path(value)}"
+        return text if value else p.path(text)
+
     def program(*directories):
         return subprocess.run(
-            [sys.executable, "-c", PROGRAM, *[d if "=" in d else p.path(d) for d in directories]],
+            [sys.executable, "-c", PROGRAM, *map(step, directories)],
             cwd=p.root,
             env=p.environ(extra={"MG_DATABASE_URL": None}),
             stdin=subprocess.DEVNULL,
@@ -91,10 +99,10 @@ def check(p, expect):
             stopped(r, "DATABASE_URL", "i/.env") and "from_c" not in tables(p.url),
             r,
         )
-        r = program("a", f"set=MG_DATABASE_URL={url_b}", "c")
+        r = program("a", f"set=MG_DATABASE_URL={url_b}", "i")
         expect(
             "a database that the program sets is used without a question",
-            r.returncode == 0 and "from_c" in tables(url_b) and "from_c" not in tables(p.url),
+            r.returncode == 0 and "from_i" in tables(url_b),
             r,
         )
 
@@ -133,6 +141,72 @@ def check(p, expect):
         expect(
             "the profile of the first project does not decide for a project with a database",
             stopped(r, "MG_ENV", "e/.env") and "from_g" not in tables(url_b),
+            r,
+        )
+
+        project("m", {".env": f"MG_DB_HOST=other.invalid\nMG_DB_NAME=x\nPG_POOL_SIZE=5\nMG_LOCK_ID=77\nEMPTY=\nPGHOST=\nMG_ENV=production\nMG_DATABASE_URL={p.url}\n", "mg.yaml": "envs:\n  production: {}\n"})
+        project("n", {"mg.yaml": f"database:\n  conninfo: {url_b}\nenvs:\n  staging: {{}}\n  production:\n    database:\n      conninfo: {url_b}\n"})
+        r = program("m", "unset=MG_DATABASE_URL", "unset=MG_ENV", "n")
+        expect(
+            "variables that a conninfo makes useless and a lock id do not stop a project",
+            r.returncode == 0 and "from_n" in tables(url_b),
+            r,
+        )
+        expect("a lock id of another project gives a warning", "change the lock id" in r.stdout, r)
+        project("o", {"mg.yaml": f"database:\n  conninfo: postgresql://other.invalid/x\nenvs:\n  production:\n    database:\n      conninfo: postgresql://other.invalid/y\n  staging:\n    database:\n      conninfo: {url_b}\n"})
+        r = program("m", "unset=MG_DATABASE_URL", "cd=o", "mg=--env staging apply")
+        expect(
+            "a profile that the caller names is used although the first project has one too",
+            r.returncode == 0 and "from_o" in tables(url_b),
+            r,
+        )
+        r = program("m", "unset=MG_DATABASE_URL", "o")
+        expect("without it the profile of the first project stops the call", stopped(r, "MG_ENV", "m/.env"), r)
+
+        project("q", {".env": f"HOST_AND_NAME={url_b.split('@')[1]}\nLOGIN=postgresql://{url_b.split('//')[1].split('@')[0]}\nMG_DATABASE_URL=${{LOGIN}}@${{HOST_AND_NAME}}\n"})
+        os.makedirs(p.path("q", "service"))
+        p.write(f"q/service/migrations/{next(numbers):04d}_q.sql", "-- migrate: up\nCREATE TABLE from_q_service (id int);\n")
+        r = program("q", "q/service")
+        expect(
+            "a subdirectory with the same .env and references in it runs",
+            r.returncode == 0 and {"from_q", "from_q_service"} <= set(tables(url_b)),
+            r,
+        )
+        host, name_a = p.url.rsplit("/", 1)
+        project("r", {".env": f"DB_NAME={name_a}\nMG_DATABASE_URL={host}/${{DB_NAME}}\n"})
+        project("s", {".env": f"DB_NAME={other}\nMG_DATABASE_URL={host}/${{DB_NAME}}\n"})
+        r = program("r", "unset=MG_DATABASE_URL", "s")
+        expect(
+            "a variable that fills the .env of the second project stops it",
+            stopped(r, "DB_NAME", "r/.env") and "from_s" not in tables(p.url),
+            r,
+        )
+        project("t", {"mg.yaml": "database:\n  host: other.invalid\n  dbname: x\n  password: ${NOT_SET}\n"})
+        r = program("a", "t")
+        expect(
+            "a project with a database and an open password is not moved to another database",
+            stopped(r, "MG_DATABASE_URL", "a/.env") and "from_t" not in tables(p.url),
+            r,
+        )
+        project("v", {".env": f"MG_DATABASE_URL={p.url}\nMG_ENV=dev\n", "mg.yaml": "envs:\n  production: {}\n  dev: {}\n"})
+        project("u", {".env": f"MG_DATABASE_URL={p.url}\nMG_ENV=production\n", "mg.yaml": "envs:\n  production: {}\n  dev: {}\n"})
+        r = program("v", "u")
+        expect(
+            "the question for production is not lost",
+            stopped(r, "MG_ENV", "v/.env") and "from_u" not in tables(p.url),
+            r,
+        )
+        r = program("u", "v")
+        expect("a question too many is no reason to stop", r.returncode == 0 and "from_v" in tables(p.url), r)
+        project("w", {".env": f"MG_DATABASE_URL={p.url}\nHISTORY=one\n", "mg.yaml": "history_schema: ${HISTORY}\n"})
+        project("x", {".env": f"MG_DATABASE_URL={p.url}\nHISTORY=two\n", "mg.yaml": "history_schema: ${HISTORY}\n"})
+        with psycopg.connect(p.url, autocommit=True) as conn:
+            conn.execute("CREATE SCHEMA one")
+            conn.execute("CREATE SCHEMA two")
+        r = program("w", "x")
+        expect(
+            "the history of the first project is not used for the second one",
+            stopped(r, "HISTORY", "w/.env") and "from_x" not in tables(p.url),
             r,
         )
 

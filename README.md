@@ -68,12 +68,12 @@ Migretti also reads `.env` files, from the current directory up to the root of t
 If a `.env` file cannot be read, for example because it belongs to another user, the file may name another database. Migretti then continues with a warning only if the environment names the database. This is the case if one of these is set, in the environment or in a nearer `.env` file:
 
 - `MG_DATABASE_URL`
-- `MG_DB_HOST` and `MG_DB_NAME`
+- `MG_DB_HOST` and `MG_DB_NAME`, if the `database` section of `mg.yaml` has no `conninfo`
 - the variables that `conninfo`, `host` or `dbname` in `mg.yaml` refer to
 
-In all other cases, also if `mg.yaml` contains a fixed connection string, Migretti stops and names the file. It also stops if neither `--env` nor `MG_ENV` is given and the file may select a profile with another target. Such a profile has its own `history_schema`, or its `database` section refers to other variables that are all set.
+In all other cases, also if `mg.yaml` contains a fixed connection string, Migretti stops and names the file. It also stops if neither `--env` nor `MG_ENV` is given and the file may select a profile with another target. Such a profile has another `history_schema` or another database than the one in use.
 
-A `.env` file can be a named pipe, as some password managers create it. Migretti reads it once and waits up to 10 seconds for its content.
+A `.env` file can be a named pipe, as some password managers create it. Migretti reads it once and waits up to 10 seconds for its content. A pipe that delivers no data counts as a file that cannot be read.
 
 If `--env` or `MG_ENV` names a profile that is missing under `envs:`, Migretti stops with an error.
 
@@ -277,6 +277,8 @@ A PostgreSQL advisory lock allows one Migretti process at a time per database. A
 
 The lock belongs to the database session. Connect directly to PostgreSQL or through a pooler in session mode. Do not use transaction pooling, for example `pool_mode = transaction` in PgBouncer. The lock does not protect there: two processes can run at the same time, and others can wait forever.
 
+With PostgreSQL 17 or older, do not put a `search_path` into the connection string of a PgBouncer. These servers do not report the setting, and in our test with PgBouncer 1.26 the second client with the same string got the default `search_path`. The next command then does not find the history. Set the `search_path` with `ALTER ROLE ... SET search_path`, or connect directly.
+
 `status`, `list`, `head` and `verify` only read. They work with a read-only database user and do not wait for the lock.
 
 ### 5.8. History Tables
@@ -322,7 +324,7 @@ The functions read `mg.yaml` and `migrations/` in the current directory and rais
 
 The functions read `.env` files each time they load the configuration. If your program must not use the profile of the surrounding project, set `MG_ENV=default`. Removing `MG_ENV` is not enough, because a `.env` file can set it again.
 
-The variables from a `.env` file stay in `os.environ` after the call. If a program then changes to the directory of a project that names its own database, Migretti stops when one of these variables would decide where the migrations run. Run each project in a process of its own, or remove the variable before the next call. If the new directory names no database, Migretti uses the one that is already loaded.
+The variables from a `.env` file stay in `os.environ` after the call. If a program then changes to the directory of another project, Migretti works out which database and history this project would use in a process of its own. It stops if these variables lead to another place, or if they remove the question for a production profile. Run each project in a process of its own, or remove the variables before the next call. If the new directory names no database, Migretti uses the variables that are already loaded.
 
 Other programs import the names below. They stay, and so do their parameters:
 

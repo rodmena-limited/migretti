@@ -11,13 +11,17 @@ PRODUCTION_NAMES = ("prod", "production", "live")
 ANSWER_TIMEOUT_SECONDS = 60
 
 
+def is_production(env: Optional[str]) -> bool:
+    return (env or "").strip().lower() in PRODUCTION_NAMES
+
+
 def check_prod_protection(args: argparse.Namespace) -> None:
     """Ask for confirmation if the profile has a production name.
 
     Dry runs are included because they execute the SQL and roll it back.
     """
     env = getattr(args, "env", None) or os.getenv("MG_ENV") or "default"
-    if env.strip().lower() not in PRODUCTION_NAMES:
+    if not is_production(env):
         return
     note = (
         " (dry run: SQL is still executed and rolled back)"

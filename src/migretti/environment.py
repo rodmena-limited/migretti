@@ -3,10 +3,11 @@
 import errno
 import io
 import os
+import re
 import select
 import stat
 import time
-from typing import Dict, List, NamedTuple, Optional, Set, Tuple, Union
+from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Union
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -16,6 +17,7 @@ logger = get_logger()
 
 PIPE_TIMEOUT_SECONDS = 10
 _PACKAGE_DIRECTORIES = ("site-packages", "dist-packages")
+_REFERENCE = re.compile(r"\$\{([^}:]*)(?::-([^}]*))?\}")
 
 
 class _Loaded(NamedTuple):
@@ -64,7 +66,7 @@ def _env_files(start: str, within_project: bool) -> List[str]:
 
 
 def _read_pipe(path: str) -> str:
-    """Read a named pipe to its end. Raises TimeoutError if no writer appears."""
+    """Read a named pipe to its end. Raises OSError if it delivers no data."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
         data = b""
@@ -79,6 +81,8 @@ def _read_pipe(path: str) -> str:
                 chunk = os.read(descriptor, 65536)
             except BlockingIOError:
                 continue
+            if not chunk and not data:
+                raise OSError(errno.EPIPE, "the named pipe was closed without data")
             if not chunk:
                 return data.decode("utf-8")
             data += chunk
@@ -109,11 +113,23 @@ def _load(path: str) -> None:
         load_dotenv(stream=content)
 
 
-def _values(path: str) -> Dict[str, Optional[str]]:
+def _own_values(path: str, environ: Dict[str, str]) -> Dict[str, str]:
+    """Return what a .env file adds to these variables."""
     content = _content(path)
     if isinstance(content, str):
-        return dotenv_values(content)
-    return dotenv_values(stream=content)
+        raw = dotenv_values(content, interpolate=False)
+    else:
+        raw = dotenv_values(stream=content, interpolate=False)
+    values: Dict[str, str] = {}
+
+    def resolve(match: "re.Match[str]") -> str:
+        name = match.group(1)
+        return environ.get(name, values.get(name, match.group(2) or ""))
+
+    for name, value in raw.items():
+        if value is not None:
+            values[name] = _REFERENCE.sub(resolve, value)
+    return {name: value for name, value in values.items() if name not in environ}
 
 
 def _stored(name: str) -> Optional[object]:
@@ -150,39 +166,41 @@ def load_env_file() -> List[str]:
     return unreadable
 
 
-def variables_of_other_projects() -> Tuple[Dict[str, str], Set[str]]:
-    """Compare the environment with the .env files of the current directory.
+def _is_unchanged(name: str) -> bool:
+    """True if the variable still has the value that migretti loaded."""
+    entry = _loaded.get(name)
+    return entry is not None and entry.stored is not None and _stored(name) is entry.stored
 
-    Returns two results. The first one contains each variable that migretti loaded in
-    another directory and that has another value here or none, with the path of its file.
-    The second one contains the names that the .env files of this directory set. Both are
-    empty as long as the directory does not change.
-    """
+
+def loaded_elsewhere() -> Dict[str, str]:
+    """Return the variables that migretti loaded in another directory, with their files."""
     directory = os.getcwd()
-    earlier = {
+    return {
         name: entry.path
         for name, entry in _loaded.items()
-        if entry.directory != directory
-        and entry.stored is not None
-        and _stored(name) is entry.stored
+        if entry.directory != directory and _is_unchanged(name)
     }
-    if not earlier:
-        return {}, set()
-    here: Dict[str, str] = {}
+
+
+def environment_without(names: Iterable[str]) -> Dict[str, str]:
+    """Return the environment as it would be if the given variables were never loaded.
+
+    The .env files of the current directory are read again for this result.
+    """
+    directory = os.getcwd()
+    removed = set(names)
+    removed.update(
+        name
+        for name, entry in _loaded.items()
+        if entry.directory == directory and _is_unchanged(name)
+    )
+    environ = {name: value for name, value in os.environ.items() if name not in removed}
     for path in _env_files(directory, within_project=True):
         try:
-            values = _values(path)
+            environ.update(_own_values(path, environ))
         except (OSError, ValueError):
             break
-        for name, value in values.items():
-            if value is not None:
-                here.setdefault(name, value)
-    foreign = {
-        name: path
-        for name, path in earlier.items()
-        if here.get(name) != os.environ.get(name)
-    }
-    return foreign, set(here)
+    return environ
 
 
 def _warn_unreadable(path: str, error: Exception) -> None:

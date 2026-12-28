@@ -105,8 +105,35 @@ def check(p, expect):
         r,
     )
     r = p.mg("apply", env=dev)
-    expect("a profile that this environment cannot use is no reason to stop", r.returncode == 0 and p.relation("a") == "a", r)
+    expect(
+        "a profile with a variable that is not set stops the command",
+        r.returncode == 1 and "MG_ENV" in r.stdout and p.relation("a") is None,
+        r,
+    )
+    p.write("mg.yaml", "database:\n  conninfo: ${DEV}\nenvs:\n  live:\n    database:\n      host: other.invalid\n      dbname: x\n")
+    r = p.mg("apply", env=dev)
+    expect(
+        "a profile with a fixed database stops the command",
+        r.returncode == 1 and "MG_ENV" in r.stdout and p.relation("a") is None,
+        r,
+    )
+    r = p.mg("status")
+    expect("with MG_DATABASE_URL the profiles make no difference", r.returncode == 0, r)
+    r = p.mg("apply", env={**dev, "MG_ENV": "default"})
+    expect("the value default allows it", r.returncode == 0 and p.relation("a") == "a", r)
+    p.mg("down", env={**dev, "MG_ENV": "default"})
+    p.write("mg.yaml", "history_schema: h\ndatabase:\n  conninfo: ${DEV}\nenvs:\n  live:\n    history_schema: h\n    database:\n      conninfo: ${DEV}\n  empty: {}\n")
+    p.query("CREATE SCHEMA h")
+    r = p.mg("apply", env=dev)
+    expect("profiles with the same database and history do not stop it", r.returncode == 0 and p.relation("a") == "a", r)
     p.mg("down", env=dev)
+    p.write("mg.yaml", "database:\n  conninfo: postgresql://other.invalid/x\n")
+    r = p.mg("apply", env={"MG_DATABASE_URL": None, "MG_DB_HOST": parts.hostname, "MG_DB_NAME": p.db_name})
+    expect(
+        "a host and a name are not enough if mg.yaml has a conninfo",
+        r.returncode == 1 and "Make the file readable" in r.stdout,
+        r,
+    )
     os.remove(p.path("mg.yaml"))
     os.remove(path)
 

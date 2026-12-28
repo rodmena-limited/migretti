@@ -14,7 +14,7 @@
 - [REQ-05] The confirmation question of migretti shall use only ASCII characters around the environment name.
   - Why: an output that is not UTF-8 stopped the command with an encoding error before the question.
 - [REQ-06] If a `.env` file cannot be read and the environment names the database, then migretti shall log a warning that names the file and continue.
-  - Why: 0.10.0 did not read a `.env` file outside the tree of the installed package. 0.11.0 and 0.11.1 stop with "Permission denied". The environment names the database with `MG_DATABASE_URL`, with `MG_DB_HOST` and `MG_DB_NAME`, or with the variables of `mg.yaml`. A service manager often reads the file and passes its variables on.
+  - Why: 0.10.0 did not read a `.env` file outside the tree of the installed package. 0.11.0 and 0.11.1 stop with "Permission denied". The environment names the database with `MG_DATABASE_URL`, with `MG_DB_HOST` and `MG_DB_NAME` if there is no `conninfo`, or with the variables of `mg.yaml`. A service manager often reads the file and passes its variables on.
 - [REQ-07] If a `.env` file is unreadable and the environment names no database, then commands that connect shall exit with status 1 and name the file.
   - Why: the unread file can name another database than `mg.yaml` or a `.env` file further up. Many projects have a fixed development database in `mg.yaml`.
 - [REQ-08] If a `.env` file cannot be read, then `mg create` shall still create the migration file.
@@ -40,16 +40,16 @@
   - Why: other programs import them.
 - [REQ-22] When migretti resets the session after a migration, migretti shall restore the role and the settings that the session had before this migration.
   - Why: a pooler in session mode applies the settings of the connection string with `SET`, and `RESET ALL` removed them. The second migration then ran in another schema.
-- [REQ-23] If a `.env` variable of another directory would decide the target of a project with its own database, then migretti shall raise an error.
-  - Why: the error names the variable and the file.
+- [REQ-23] If variables from another directory give a project with its own database another target than a new process has, then migretti shall raise an error.
+  - Why: the target is the server, the database, the role and the history. The error names the variables and their files.
   - Why: the second project in one process used the database of the first one. A first version exchanged the variables instead. A review showed that this moved migrations to another database in three cases.
 - [REQ-24] If the new directory names no database, then migretti shall use the variables that are already loaded.
   - Why: a package that contains its own migrations changes to its directory and expects the database of the program.
 - [REQ-25] Where a `.env` file is a named pipe, migretti shall read it once in each process.
   - Why: 0.10.0 reads such files. 0.11.0 and 0.11.1 ignored them and used the database in `mg.yaml`.
-- [REQ-26] If a named pipe delivers no complete content within 10 seconds, then migretti shall treat the file as unreadable.
+- [REQ-26] If a named pipe delivers no complete content within 10 seconds or closes without data, then migretti shall treat the file as unreadable.
 - [REQ-27] If a `.env` file is unreadable, no profile is given, and one has another target, then commands that connect shall exit with status 1.
-  - Why: the file can select this profile with `MG_ENV`. A profile has another target if it has its own `history_schema`, or if its `database` section refers to other variables that are all set.
+  - Why: the file can select this profile with `MG_ENV`. A profile has another target if its `history_schema` or the database in its `database` section differs from the one in use.
 - [REQ-28] When a program has read ahead on standard input or has replaced the function `input`, migretti shall take the answer from there.
   - Why: this works with 0.10.0 and 0.11.1, for example in a notebook.
 - [REQ-29] While 400 other histories without a match exist, `mg status` shall finish within 3 seconds.
@@ -60,6 +60,9 @@
   - Why: an error at this point marked a finished migration as unfinished.
 - [REQ-32] While the current directory stays the same, migretti shall keep each variable that it loaded from a `.env` file.
   - Why: a hook can remove the file. The command then changed its target.
+- [REQ-33] If variables from another directory would remove the production question of a project with its own database, then migretti shall raise an error.
+- [REQ-34] If variables from another directory change only the lock id of a project with its own database, then migretti shall log a warning.
+  - Why: two runners with different lock ids do not wait for each other. The target of the command is correct.
 
 ## SYNTHESIS
 
@@ -78,6 +81,7 @@
 - Input validation at the point where a section becomes a script (REQ-09).
 - Read-only search through the system catalog with a savepoint and `NOWAIT`. The checksums of the files are computed once (REQ-11, REQ-13, REQ-29).
 - Save and restore of the session state instead of a reset to defaults (REQ-22). The state is read before the transaction starts, and each setting is restored in a savepoint (REQ-30, REQ-31).
+- Comparison of two results: the configuration is computed with the variables of the process and with those of a new process in the same directory. Only a different target stops the command (REQ-23, REQ-24, REQ-33).
 - Ownership of a value: a variable belongs to a `.env` file only while the environment still holds the object that migretti stored (REQ-23, REQ-24).
 - Exit codes outside the values 1 and 2, which mean an error and a wrong option (REQ-15 to REQ-17).
 
@@ -86,7 +90,7 @@
 - Confirmation. [CHOSEN: time limit without a terminal (REQ-01, REQ-02)] [REJECTED: refuse each input that is not a terminal; it breaks scripts that pipe `yes` (REQ-02)]
 - Reading the answer. [CHOSEN: `input` with a timer (REQ-28)] [REJECTED: `select` and `os.read`; an independent review showed that it loses text which Python has already buffered (REQ-28)]
 - Unreadable `.env`. [CHOSEN: continue only if the environment names the database (REQ-06, REQ-07)] [REJECTED: accept a fixed database in `mg.yaml`; it is often the development database (REQ-07)] [REJECTED: always continue; the command could reach the wrong database (REQ-07)] [REJECTED: always stop; it breaks the upgrade from 0.10.0 (REQ-06)]
-- Two projects in one process. [CHOSEN: stop if the target is in doubt (REQ-23)] [REJECTED: exchange the variables when the directory changes; an independent review showed that a command could change its target or lose the question for production (REQ-32)] [REJECTED: a warning only; the migrations are already in the wrong database when somebody reads it (REQ-23)]
+- Two projects in one process. [CHOSEN: stop if the target is in doubt (REQ-23)] [REJECTED: exchange the variables when the directory changes; an independent review showed that a command could change its target or lose the question for production (REQ-32)] [REJECTED: a warning only; the migrations are already in the wrong database when somebody reads it (REQ-23)] [REJECTED: a list of variables that decide the target; an independent review found seven cases in which it stopped a program without need, and one that it missed (REQ-23)]
 - History in another schema. [CHOSEN: error for a missing schema that the `search_path` does not name, warning in other cases (REQ-11, REQ-13)] [REJECTED: error in each case; it stops projects with one history for each tenant (REQ-13)]
 - Rollback of one migration without a profile name. [CHOSEN: describe it in the README] [REJECTED: ask a question; it breaks scripts that roll back test databases without `--yes`]
 - `database` section of a profile. [CHOSEN: warning (REQ-19)] [REJECTED: merge the sections; it changes the connection of existing projects]
@@ -125,3 +129,5 @@
 - [ ] REQ-30: not verified yet
 - [ ] REQ-31: not verified yet
 - [ ] REQ-32: not verified yet
+- [ ] REQ-33: not verified yet
+- [ ] REQ-34: not verified yet
