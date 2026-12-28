@@ -54,6 +54,45 @@ def test_unclear_files_are_refused_or_reported(content, message, caplog):
     assert message in caplog.text
 
 
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        (
+            "-- migrate: up\n\n\n-- migrate: down\n\n\n"
+            "-- migrate: up\n\nSELECT 1;\n\n-- migrate: down\n\nSELECT 2;\n",
+            ("SELECT 1;", "SELECT 2;", False),
+        ),
+        (
+            "-- migrate: up\n-- note\n-- migrate: up\nSELECT 1;\n-- migrate: down\nSELECT 2;",
+            ("-- note\nSELECT 1;", "SELECT 2;", False),
+        ),
+        (
+            "-- migrate: up\n-- migrate: down\nSELECT 2;\n-- migrate: up\nSELECT 1;",
+            ("SELECT 1;", "SELECT 2;", False),
+        ),
+        (
+            "-- migrate: no-transaction\n-- migrate: up\n-- migrate: up\nSELECT 1;",
+            ("SELECT 1;", "", True),
+        ),
+    ],
+)
+def test_marker_may_repeat_after_an_empty_section(content, expected):
+    assert parse_migration_sql(content) == expected
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "-- migrate: up\n-- migrate: up\nSELECT 1;\n-- migrate: up\nSELECT 2;",
+        "-- migrate: up\nSELECT 1;\n-- migrate: down\n-- migrate: up\nSELECT 2;",
+        "-- migrate: up\nSELECT 1;\n-- migrate: down\nSELECT 2;\n-- migrate: down\n",
+    ],
+)
+def test_marker_may_not_repeat_after_sql(content):
+    with pytest.raises(ValueError, match="first one is followed by SQL"):
+        parse_migration_sql(content)
+
+
 def test_ordinary_comments_are_not_markers():
     content = "-- migration: x\n-- migrate users later\n-- migrate: up\nSELECT 1;"
     assert parse_migration_sql(content)[0] == "SELECT 1;"

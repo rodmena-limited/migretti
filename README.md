@@ -116,7 +116,7 @@ Because Migretti controls that transaction, it refuses a migration that contains
 
 After each migration Migretti resets the role and all settings of the session. A `SET search_path` or `SET ROLE` in one file has no effect on the next file. Roles and settings from the connection string stay in force.
 
-The file may contain only the marker lines `-- migrate: up`, `-- migrate: down` and `-- migrate: no-transaction`. If a marker is misspelled or appears twice, or if SQL stands before the first marker, `mg apply` refuses the file before it changes anything.
+The file may contain only the marker lines `-- migrate: up`, `-- migrate: down` and `-- migrate: no-transaction`. If a marker is misspelled, if it appears again after a section with SQL, or if SQL stands before the first marker, `mg apply` refuses the file before it changes anything.
 
 If a pending migration sorts before an already-applied one (typically after merging a branch), `mg apply` stops and lists it. Review the ordering, then re-run with `--allow-out-of-order` to apply anyway.
 
@@ -301,7 +301,7 @@ Check these points before you upgrade:
 - **`.env`.** Migretti no longer reads a `.env` file outside your repository. Earlier releases looked above the directory where the package is installed. If such a file contains `MG_` variables, Migretti names it in a warning. The `.env` files of your own repository are now always read, so check whether one of them sets `MG_DATABASE_URL`, because that variable wins over `mg.yaml`.
 - **Transaction commands.** A migration or seed with `COMMIT`, `ROLLBACK` or `SAVEPOINT` inside is refused. Earlier releases ran it and could leave it half applied. This concerns migrations that you still have to apply, the files from which you build a new database, and the `down` SQL of a rollback.
 - **Session settings.** A `SET` in one migration no longer affects the ones after it. If your migrations rely on that, a new database will differ from your existing ones. Put the `SET` into the files that need it, or into the connection string.
-- **Markers.** A misspelled or repeated `-- migrate:` line is an error. Earlier releases ignored it.
+- **Markers.** A misspelled `-- migrate:` line is an error, and so is a second `up` or `down` marker after a section that contains SQL. Earlier releases ignored both. A repeated marker after an empty section is accepted from 0.11.1 on.
 - **Exit status.** A missing `migrations/` directory and a declined confirmation now give status 1.
 - **Configuration.** An unknown hook name or an invalid `lock_id` is an error. Earlier releases ignored the hook and used the default lock.
 

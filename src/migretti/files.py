@@ -67,8 +67,11 @@ def parse_migration_sql(
     for number, line in enumerate(_NEWLINE.split(content.lstrip("\ufeff")), start=1):
         word = _marker(line)
         if word in ("up", "down"):
-            if word in seen:
-                problem(f"has a second '-- migrate: {word}' marker in line {number}")
+            if word in seen and has_statements("\n".join(sections[word])):
+                problem(
+                    f"has a second '-- migrate: {word}' marker in line {number}, and the "
+                    "first one is followed by SQL"
+                )
             seen.add(word)
             current = word
             continue

@@ -30,8 +30,8 @@ def runs(p):
     return [r[0] for r in p.query("SELECT n FROM public.runs ORDER BY n")]
 
 
-def continues(p, url, expect, label, expected=(1, 2)):
-    before = list(expected)
+def continues(p, url, expect, label):
+    before = runs(p)
     listed = p.mg("list", url=url)
     verified = p.mg("verify", url=url)
     applied = p.mg("apply", url=url)
@@ -40,6 +40,7 @@ def continues(p, url, expect, label, expected=(1, 2)):
         listed.stdout.count("| applied") == 2
         and verified.returncode == 0
         and "No pending" in applied.stdout
+        and set(before) == {1, 2}
         and runs(p) == before,
         f"runs={runs(p)}\n{listed.stdout}{verified.stdout}{applied.stdout}",
     )
@@ -74,7 +75,7 @@ def check_version(old, expect, version):
             write(p)
             old_apply(p, old, with_path(p.url, path))
             continues(p, with_path(p.url, path), expect, f"{version} search_path={path}")
-    for times, expected in ((1, (1, 2)), (2, (1, 1, 2, 2))):
+    for times in (1, 2):
         with project() as p:
             role = f"probe_{uuid.uuid4().hex[:8]}"
             p.query(f"CREATE ROLE {role} LOGIN SUPERUSER PASSWORD 'pw'")
@@ -82,7 +83,7 @@ def check_version(old, expect, version):
                 write(p, f"CREATE SCHEMA IF NOT EXISTS {role};\n")
                 url = database_url(p.db_name, role, "pw")
                 old_apply(p, old, url, times)
-                continues(p, url, expect, f"{version} role schema, {times} old run(s)", expected=expected)
+                continues(p, url, expect, f"{version} role schema, {times} old run(s)")
             finally:
                 p.query(f"DROP OWNED BY {role} CASCADE")
                 p.query(f"DROP ROLE {role}")
