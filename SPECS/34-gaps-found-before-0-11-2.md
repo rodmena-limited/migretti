@@ -110,43 +110,45 @@
 
 ## VERIFICATION
 
-- [ ] REQ-01: not verified yet
-- [ ] REQ-02: not verified yet
-- [ ] REQ-03: not verified yet
-- [ ] REQ-04: not verified yet
-- [ ] REQ-05: not verified yet
-- [ ] REQ-06: not verified yet
-- [ ] REQ-07: not verified yet
-- [ ] REQ-08: not verified yet
-- [ ] REQ-09: not verified yet
-- [ ] REQ-10: not verified yet
-- [ ] REQ-11: not verified yet
-- [ ] REQ-12: not verified yet
-- [ ] REQ-13: not verified yet
-- [ ] REQ-14: not verified yet
-- [ ] REQ-15: not verified yet
-- [ ] REQ-16: not verified yet
-- [ ] REQ-17: not verified yet
-- [ ] REQ-18: not verified yet
-- [ ] REQ-19: not verified yet
-- [ ] REQ-20: not verified yet
-- [ ] REQ-21: not verified yet
-- [ ] REQ-22: not verified yet
-- [ ] REQ-23: not verified yet
-- [ ] REQ-24: not verified yet
-- [ ] REQ-25: not verified yet
-- [ ] REQ-26: not verified yet
-- [ ] REQ-27: not verified yet
-- [ ] REQ-28: not verified yet
-- [ ] REQ-29: not verified yet
-- [ ] REQ-30: not verified yet
-- [ ] REQ-31: not verified yet
-- [ ] REQ-32: not verified yet
-- [ ] REQ-33: not verified yet
-- [ ] REQ-34: not verified yet
-- [ ] REQ-35: not verified yet
-- [ ] REQ-36: not verified yet
-- [ ] REQ-37: not verified yet
-- [ ] REQ-38: not verified yet
-- [ ] REQ-39: not verified yet
-- [ ] REQ-40: not verified yet
+The 8 combinations are Python 3.8 to 3.15 (release candidate) with PostgreSQL 14 to 19, all with the built wheel.
+
+- [x] REQ-01: `probe_confirmation_without_terminal.py` ("an open input without an answer ends after about 60 seconds", "nothing ran in that command") passed in all 8 combinations; with 0.11.1 the command was still waiting when the probe ended it
+- [x] REQ-02: `probe_confirmation_without_terminal.py` ("a piped yes runs the command", "an answer that arrives late and in parts is used") passed in all 8 combinations
+- [x] REQ-03: the built wheel on a terminal: the answer `yes` after 70 seconds ran the migration, `no` ended with status 1
+- [x] REQ-04: `probe_confirmation_without_terminal.py` ("a closed input is reported with the option --yes") passed in all 8 combinations
+- [x] REQ-05: `probe_confirmation_without_terminal.py` ("the question works with an output that is not UTF-8") passed in all 8 combinations
+- [x] REQ-06: `probe_unreadable_dotenv.py`: `mg apply` with `MG_DATABASE_URL`, with `MG_DB_HOST` and `MG_DB_NAME`, and with a variable of `mg.yaml` ran and named the file; passed in all 8 combinations, fails on 0.11.1
+- [x] REQ-07: `probe_unreadable_dotenv.py`: `mg apply` ended with status 1 before the hook ran, also with a fixed host in `mg.yaml` and with a name without a host; passed in all 8 combinations
+- [x] REQ-08: `probe_unreadable_dotenv.py` ("create works" for 3 kinds of unreadable files) passed in all 8 combinations, fails on 0.11.1
+- [x] REQ-09: `probe_nul_character.py`: `apply`, the dry run, a non-transactional migration, a rollback and a seed were refused and nothing ran; a NUL character after the last statement does no harm; passed in all 8 combinations
+- [x] REQ-10: `probe_database_encodings.py`: SQL_ASCII, LATIN1 and UTF8 with `apply`, a second run, `list`, `verify` and `down`, and `COPY` from a file of the server; passed in all 8 combinations
+- [x] REQ-11: `probe_history_in_another_schema.py`: `status`, `verify`, `apply`, the dry run and `down` ended with status 1 and named the right schema, and no schema was created; passed in all 8 combinations
+- [x] REQ-12: `probe_history_in_another_schema.py` ("a missing schema is created when no other history has the migrations") and `probe_tenant_history_schema.py` (second tenant with a `search_path`) passed in all 8 combinations
+- [x] REQ-13: `probe_history_in_another_schema.py` ("an existing empty schema starts a separate history with a warning", "a search_path that hides the history gives a warning") and `probe_other_history_is_only_read.py` passed in all 8 combinations
+- [x] REQ-14: `probe_history_in_another_schema.py` ("verify without a history stays successful and warns that it compared nothing") passed in all 8 combinations
+- [x] REQ-15: `probe_status_for_scripts.py` ("0 when every file is applied") passed in all 8 combinations
+- [x] REQ-16: `probe_status_for_scripts.py` ("3 while a migration is pending") passed in all 8 combinations
+- [x] REQ-17: `probe_status_for_scripts.py` ("4 while a migration is unfinished", also with another one pending and with the file gone) passed in all 8 combinations
+- [x] REQ-18: 48 local checkouts applied with 0.11.1 and with the built wheel: the output and exit status of `mg status` and `mg list` were equal for all 48
+- [x] REQ-19: `probe_replaced_profile_keys.py` ("the lost key is named once and the command runs") passed in all 8 combinations, fails on 0.11.1
+- [x] REQ-20: `probe_replaced_profile_keys.py` ("a profile with conninfo: no warning", "a set MG_DATABASE_URL: no warning") passed in all 8 combinations
+- [x] REQ-21: `tests/test_public_interface.py` passed in all 8 combinations; stabilize ran 128 of 128 of its migration tests with the built wheel, with upgrades from its releases 0.32.1 and 0.33.1
+- [x] REQ-22: `probe_session_pooler.py` through PgBouncer 1.26 in session mode passed in all 8 combinations, fails on 0.11.1; `tests/integration/test_session_settings.py` changed each setting that a session can change on PostgreSQL 14 to 19 and found each value again
+- [x] REQ-23: `probe_random_project_pairs.py` compared 2,000 random pairs of projects with new processes, and 100,000 in a longer run, and found no other target and no stop without need; `probe_two_projects_one_process.py` checks the message and the tables in 29 cases; both passed in all 8 combinations and fail on 0.11.1
+- [x] REQ-24: `probe_two_projects_one_process.py` ("a project without a database of its own uses the variable of the process", "a command for the database of a production project still asks", "a reference that only the first project can fill is filled") passed in all 8 combinations
+- [x] REQ-25: `probe_dotenv_pipe.py` ("a .env that is a named pipe is read", "one command reads it once") passed in all 8 combinations, fails on 0.11.1
+- [x] REQ-26: `probe_dotenv_pipe.py`: without a writer `mg apply` ended after 10 seconds, and with `MG_DATABASE_URL` it continued; a pipe that was closed without data stopped the command; passed in all 8 combinations
+- [x] REQ-27: `probe_unreadable_dotenv.py` ("a file that may select a profile with its own history stops the command", "a file that may select a profile with another database stops the command", "a profile with a fixed database stops the command", "a profile named by the caller is used") passed in all 8 combinations
+- [x] REQ-28: `probe_answers_of_wrapping_programs.py` passed in all 8 combinations
+- [x] REQ-29: `probe_many_histories.py`: 1.3 seconds on PostgreSQL 18, best of three runs (limit 3 seconds)
+- [x] REQ-30: `probe_transaction_commands.py`: a migration, a rollback and a seed chose their isolation level, and an update in the level `repeatable read` saw the rows of a writer it had waited for; passed in all 8 combinations
+- [x] REQ-31: `tests/integration/test_session_settings.py`: a role that cannot restore `log_statement` and a role without access to `pg_settings` applied two migrations with one warning; passed in all 8 combinations
+- [x] REQ-32: `probe_dotenv_removed_by_hook.py` ("a command keeps its profile when a hook removes the .env file") passed in all 8 combinations
+- [x] REQ-33: `probe_two_projects_one_process.py` ("the question for production is not lost", "a question too many is no reason to stop", "a project without a database keeps its question for production") and `probe_random_project_pairs.py` passed in all 8 combinations
+- [x] REQ-34: `probe_two_projects_one_process.py` ("a lock id of another project gives a warning", "variables that a conninfo makes useless and a lock id do not stop a project") passed in all 8 combinations
+- [x] REQ-35: `probe_two_projects_one_process.py` ("a project without a database keeps its history", "a hook does not get a variable of the first project") passed in all 8 combinations
+- [x] REQ-36: `tests/test_environment.py` (`test_switch_of_python_dotenv`, `test_switch_of_the_installed_python_dotenv`) passed in all 8 combinations; nine releases of python-dotenv from 0.10.5 to 1.2.5 were called with the switch, and 1.2.0 is the first one that obeys it
+- [x] REQ-37: `tests/test_environment.py::test_threads_load_one_after_the_other` and `test_child_process_does_not_wait_for_a_thread_of_its_parent` passed in all 8 combinations; they fail without the lock and without the new lock in a child process
+- [x] REQ-38: `tests/test_environment.py` (changed, corrected, rewritten and removed files) passed in all 8 combinations; 12,000 random pairs in which a file changed during the run gave no stop without need, and another target only where the changed project no longer names a database
+- [x] REQ-39: `probe_two_projects_one_process.py` ("a hook that refers to the URL of the first project does not select its database") and `probe_random_project_pairs.py` passed in all 8 combinations; the previous candidate fails both
+- [x] REQ-40: `tests/test_environment.py` (`test_switch_of_another_project`, `test_switch_in_a_nearer_file_hides_the_farther_one`) and `probe_random_project_pairs.py` passed in all 8 combinations; the previous candidate fails them
