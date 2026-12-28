@@ -10,7 +10,7 @@ You are an AI agent using `migretti` (mg) to manage database migrations for a Py
 ## Core Rules
 1. **Migrations Directory**: All SQL files reside in `migrations/`. Do not create them manually; use `mg create`.
 2. **File Format**: Each file has a ULID prefix. Content is split into `-- migrate: up` and `-- migrate: down`.
-3. **Atomicity**: Each migration runs in a transaction that migretti controls. Do not write `BEGIN`, `COMMIT`, `ROLLBACK` or `SAVEPOINT`. Use the `-- migrate: no-transaction` header for `CREATE INDEX CONCURRENTLY`.
+3. **Atomicity**: Each migration runs in a transaction that migretti controls. Do not write `BEGIN`, `COMMIT` or `ROLLBACK`. Savepoints (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`) work. Use the `-- migrate: no-transaction` header for `CREATE INDEX CONCURRENTLY`.
 4. **Session state**: The role and all settings are reset after each migration. Repeat `SET search_path` or `SET ROLE` in each file that needs it.
 5. **Applied files**: Do not edit a migration that is already applied. Create a new one.
 6. **Configuration**: Managed via `mg.yaml` or `MG_DATABASE_URL`. `history_schema` in `mg.yaml` names the schema of the history tables.

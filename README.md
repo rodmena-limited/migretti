@@ -112,7 +112,7 @@ mg up
 
 Each migration runs in its own transaction, together with its row in the history. Migretti commits it before it logs "Applied" and starts the next one.
 
-Because Migretti controls that transaction, it refuses a migration that contains `COMMIT`, `ROLLBACK`, `SAVEPOINT` or a similar command. One `BEGIN` and one `COMMIT` around the whole section are accepted.
+Because Migretti controls that transaction, it refuses a migration that contains `COMMIT`, `ROLLBACK` or `PREPARE TRANSACTION`. One `BEGIN` and one `COMMIT` around the whole section are accepted. Savepoints work: `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT`.
 
 After each migration Migretti resets the role and all settings of the session. A `SET search_path` or `SET ROLE` in one file has no effect on the next file. Roles and settings from the connection string stay in force.
 
@@ -242,7 +242,7 @@ Migretti keeps the original files in `migrations/.squash_backup`. It refuses to 
 
 ### 5.6. Production Safety
 
-For environments named `prod`, `production` or `live`, Migretti asks for confirmation before `apply`, `up`, `rollback`, `down`, `fix`, `seed` and dry runs. Pass `--yes` to skip the question. Without a terminal, for example in CI, Migretti cannot ask and stops with an error unless `--yes` is present. If you answer "no", the exit status is 1.
+For environments named `prod`, `production` or `live`, Migretti asks for confirmation before `apply`, `up`, `rollback`, `down`, `fix`, `seed` and dry runs. Pass `--yes` to skip the question. Always pass it in CI. Migretti runs nothing without an answer, but without `--yes` it reads the answer from the standard input. It stops with an error if the input is closed or empty, and waits if the input stays open. If you answer "no", the exit status is 1.
 
 ### 5.7. Concurrency Control
 
@@ -298,8 +298,9 @@ The history tables of releases 0.9 and 0.10 stay valid, and applied migrations d
 Check these points before you upgrade:
 
 - **libpq.** Releases up to 0.9.4 installed a copy of `libpq` with `psycopg[binary]`. Now the system must provide it.
+- **sqlparse.** Migretti no longer installs `sqlparse`. If your own code imports it, add it to the dependencies of your project.
 - **`.env`.** Migretti no longer reads a `.env` file outside your repository. Earlier releases looked above the directory where the package is installed. If such a file contains `MG_` variables, Migretti names it in a warning. The `.env` files of your own repository are now always read, so check whether one of them sets `MG_DATABASE_URL`, because that variable wins over `mg.yaml`.
-- **Transaction commands.** A migration or seed with `COMMIT`, `ROLLBACK` or `SAVEPOINT` inside is refused. Earlier releases ran it and could leave it half applied. This concerns migrations that you still have to apply, the files from which you build a new database, and the `down` SQL of a rollback.
+- **Transaction commands.** A migration or seed with `COMMIT`, `ROLLBACK` or `PREPARE TRANSACTION` inside is refused. Earlier releases ran it and could leave it half applied. Savepoints still work. This concerns migrations that you still have to apply, the files from which you build a new database, and the `down` SQL of a rollback.
 - **Session settings.** A `SET` in one migration no longer affects the ones after it. If your migrations rely on that, a new database will differ from your existing ones. Put the `SET` into the files that need it, or into the connection string.
 - **Markers.** A misspelled `-- migrate:` line is an error, and so is a second `up` or `down` marker after a section that contains SQL. Earlier releases ignored both. A repeated marker after an empty section is accepted from 0.11.1 on.
 - **Exit status.** A missing `migrations/` directory and a declined confirmation now give status 1.
