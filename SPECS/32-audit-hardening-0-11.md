@@ -1,7 +1,7 @@
 # #32: Audit fixes and plain psycopg for release 0.11.0
 
 - Ticket: issuedb #32
-- Status: in-progress
+- Status: closed 2026-12-28
 
 ## TERMS
 
