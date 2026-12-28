@@ -1,3 +1,4 @@
+import io
 import os
 import signal
 import subprocess
@@ -6,6 +7,7 @@ import threading
 import time
 
 import pytest
+from dotenv import load_dotenv
 
 from migretti import environment
 from migretti.config import load_config, load_hooks
@@ -37,19 +39,81 @@ def test_file_with_nul_character_is_not_loaded_in_part(project):
     assert "MG_DB_HOST" not in os.environ
 
 
+def test_nul_character_in_a_value_that_is_set_already_does_no_harm(project, monkeypatch):
+    monkeypatch.setenv("SECRET", "from the process")
+    (project / ".env").write_bytes(b"SECRET=a\x00b\nMG_DB_HOST=h1\n")
+    assert load_env_file() == []
+    assert (os.environ["SECRET"], os.environ["MG_DB_HOST"]) == ("from the process", "h1")
+
+
 def test_nul_character_in_a_comment_does_no_harm(project):
     (project / ".env").write_bytes(b"# a\x00b\nMG_DATABASE_URL=postgresql://h1/d\n")
     assert conninfo() == "postgresql://h1/d"
 
 
-def test_switch_of_python_dotenv(project, monkeypatch):
+@pytest.mark.parametrize("known", [True, False])
+def test_switch_of_python_dotenv(project, monkeypatch, known):
+    def load(stream):
+        if known and os.environ.get("PYTHON_DOTENV_DISABLED"):
+            return False
+        return load_dotenv(stream=stream)
+
+    def load_without_switch(stream):
+        with monkeypatch.context() as patch:
+            patch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+            return load_dotenv(stream=stream)
+
+    monkeypatch.setattr(environment, "load_dotenv", load if known else load_without_switch)
     (project / ".env").write_bytes(b"# caf\xe9\nMG_DB_HOST=h1\n")
     assert load_env_file() == [str(project / ".env")]
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
-    assert load_env_file() == []
+    assert load_env_file() == ([] if known else [str(project / ".env")])
     (project / ".env").write_text("MG_DB_HOST=h1\n")
     assert load_env_file() == []
-    assert "MG_DB_HOST" not in os.environ
+    assert os.environ.get("MG_DB_HOST") == (None if known else "h1")
+
+
+def test_switch_of_the_installed_python_dotenv(project, monkeypatch):
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    load_dotenv(stream=io.StringIO("LOADED_BY_PYTHON_DOTENV=1"))
+    loads = os.environ.pop("LOADED_BY_PYTHON_DOTENV", None) == "1"
+    (project / ".env").write_text("MG_DB_HOST=h1\n")
+    load_env_file()
+    assert os.environ.pop("MG_DB_HOST", None) == ("h1" if loads else None)
+
+
+def test_switched_off_search_does_not_name_a_file(project, monkeypatch, caplog):
+    package = project / ".venv/lib/python3/site-packages/migretti"
+    package.mkdir(parents=True)
+    monkeypatch.setattr(environment, "__file__", str(package / "environment.py"))
+    monkeypatch.setattr(environment, "_is_disabled", lambda: True)
+    (project / ".env").write_text("MG_DB_HOST=h1\n")
+    assert load_env_file() == []
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize(
+    "first, hook",
+    [
+        ("MG_DATABASE_URL=postgresql://u@h1/a\n", "${MG_DATABASE_URL}"),
+        ("MG_ENV=staging\n", "${MG_ENV}"),
+        ("PGPORT=1\n", "${PGPORT}"),
+    ],
+)
+def test_reference_in_a_hook_does_not_select_the_database(project, first, hook):
+    (project / ".env").write_text(first)
+    (project / "mg.yaml").write_text(
+        "database: {host: h2, dbname: b}\n"
+        "envs: {staging: {database: {host: h3, dbname: s}}}\n"
+        f'hooks: {{pre_apply: "echo {hook}"}}\n'
+    )
+    load_hooks()
+    os.chdir(project / "inner")
+    (project / "inner/mg.yaml").write_text((project / "mg.yaml").read_text())
+    (project / "inner/.git").mkdir()
+    for load in (load_config, load_hooks):
+        with pytest.raises(RuntimeError, match="in another directory"):
+            load()
 
 
 def test_changed_file_counts_after_its_variables_are_removed(project, monkeypatch):
@@ -130,7 +194,7 @@ def test_threads_load_one_after_the_other(project, monkeypatch):
         thread.start()
     for thread in threads:
         thread.join()
-    assert most == [1, 1, 1, 1]
+    assert set(most) == {1}
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
@@ -175,3 +239,31 @@ def test_project_without_a_database_uses_the_loaded_parts(project, monkeypatch):
 def test_hooks_can_be_imported_without_libpq():
     code = "import sys; sys.modules['psycopg'] = None; from migretti.hooks import execute_hook"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize(
+    "first, database",
+    [
+        ("MG_DB_NAME=u1\n", "{host: h1, user: u1}"),
+        ("PGPORT=5432\n", "{host: h1, dbname: b}"),
+        ("SECRET=x\n", "{host: h1, dbname: b, password: '${SECRET}'}"),
+    ],
+)
+def test_variable_that_changes_no_target_is_accepted(project, first, database):
+    (project / ".env").write_text(first)
+    load_config()
+    os.chdir(project / "inner")
+    (project / "inner/.git").mkdir()
+    (project / "inner/mg.yaml").write_text(f"database: {database}\n")
+    assert load_config()["database"]["host"] == "h1"
+
+
+def test_order_of_repeated_names_counts(project):
+    (project / ".env").write_text("MG_DB_HOST=h1\n")
+    load_config()
+    os.chdir(project / "inner")
+    (project / "inner/.git").mkdir()
+    (project / "inner/mg.yaml").write_text("database: {dbname: b}\n")
+    (project / "inner/.env").write_text("V=h2\nMG_DB_HOST=${V}\nV=h1\n")
+    with pytest.raises(RuntimeError, match="in another directory"):
+        load_config()

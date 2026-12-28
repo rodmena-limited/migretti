@@ -250,6 +250,14 @@ def check(p, expect):
             r,
         )
 
+        project("backup", {"mg.yaml": f"database:\n  conninfo: {url_b}\nhooks:\n  pre_apply: touch ran ${{MG_DATABASE_URL}}\n"})
+        r = program("a", "backup")
+        expect(
+            "a hook that refers to the URL of the first project does not select its database",
+            stopped(r, "MG_DATABASE_URL", "a/.env") and "from_backup" not in tables(p.url) and not os.path.exists(p.path("backup", "ran")),
+            r,
+        )
+
         if os.geteuid() != 0:
             project("h", {".env": f"MG_DATABASE_URL={url_b}\n"})
             os.chmod(p.path("h", ".env"), 0)

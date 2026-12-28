@@ -94,12 +94,20 @@ def _names_database(database: Dict[str, Any], environ: Mapping[str, str]) -> boo
     return any(connection.get(key) for key in _NAMING_KEYS)
 
 
-def _target(project: Project, environ: Mapping[str, str]) -> Target:
-    """Return where a command works with these variables."""
+def _target(
+    project: Project,
+    environ: Mapping[str, str],
+    values: Optional[Mapping[str, str]] = None,
+) -> Target:
+    """Return where a command works with these variables.
+
+    References in mg.yaml use the values. Their default is environ.
+    """
+    known = environ if values is None else values
     scope = project.scope(environ)
     bind = project.references.bind
     connection = _connection(
-        database_settings(scope, project.references, environ), environ
+        database_settings(scope, project.references, environ, known), environ
     )
     if connection and "service" not in connection:
         connection.setdefault("port", "5432")
@@ -109,10 +117,10 @@ def _target(project: Project, environ: Mapping[str, str]) -> Target:
     hook_names = sorted(set(project.references.names(hooks)))
     return Target(
         connection,
-        str(bind(scope.get("history_schema") or "", environ)),
-        tuple(environ.get(name) for name in hook_names),
+        str(bind(scope.get("history_schema") or "", known)),
+        tuple(known.get(name) for name in hook_names),
         is_production(project.env or environ.get("MG_ENV")),
-        environ.get("MG_LOCK_ID") or str(bind(scope.get("lock_id") or "", environ)),
+        environ.get("MG_LOCK_ID") or str(bind(scope.get("lock_id") or "", known)),
     )
 
 
@@ -133,8 +141,8 @@ def _own_target(project: Project, elsewhere: Mapping[str, str]) -> Tuple[Target,
     known = {k: v for k, v in section.items() if missing.isdisjoint(names(v))}
     settings = database_settings({"database": known}, project.references, environ)
     if _names_database(settings, environ):
-        environ.update({name: os.environ[name] for name in missing if name in elsewhere})
-        return _target(project, environ), True
+        filled = {name: os.environ[name] for name in missing if name in elsewhere}
+        return _target(project, environ, {**environ, **filled}), True
     both = [name for name in elsewhere if name in environ]
     return _target(project, environment_without(both)), False
 

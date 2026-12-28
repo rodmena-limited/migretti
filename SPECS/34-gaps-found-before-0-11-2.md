@@ -66,12 +66,14 @@
   - Why: two runners with different lock ids do not wait for each other. The target of the command is correct.
 - [REQ-35] If a project without a database of its own sets the history or a hook variable itself, then REQ-23 shall apply to these values.
   - Why: the `.env` file of the second project is ignored for names that the first one has set.
-- [REQ-36] While `PYTHON_DOTENV_DISABLED` is set to a true value, migretti shall read no `.env` file.
-  - Why: this is the switch of python-dotenv. 0.11.1 obeys it with a release of python-dotenv that knows it.
+- [REQ-36] While `PYTHON_DOTENV_DISABLED` switches the installed python-dotenv off, migretti shall read no `.env` file.
+  - Why: 0.11.1 behaves like this. Releases of python-dotenv before 1.2.0 do not know the switch, and migretti reads the file with them.
 - [REQ-37] When several threads load `.env` files, migretti shall load them one after the other.
   - Why: without a lock, one thread can take the variables of another project for its own. An independent review found this.
-- [REQ-38] If a `.env` file changes while a program runs, then migretti shall compare a second project with the current content.
-  - Why: a process that starts after the change reads this content. Values in use stay in the environment (REQ-32).
+- [REQ-38] If a `.env` file changes during a run, then migretti shall use its new content only for variables that are not set.
+  - Why: a set variable keeps its value (REQ-32). A new process reads the new content.
+- [REQ-39] If only a reference in `mg.yaml` needs a variable from another directory, then migretti shall use this variable only for references.
+  - Why: a hook that mentions `MG_DATABASE_URL` or `MG_ENV` made the check accept the database of the first project. An independent review found this.
 
 ## SYNTHESIS
 
@@ -144,3 +146,4 @@
 - [ ] REQ-36: not verified yet
 - [ ] REQ-37: not verified yet
 - [ ] REQ-38: not verified yet
+- [ ] REQ-39: not verified yet

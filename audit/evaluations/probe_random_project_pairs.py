@@ -22,6 +22,7 @@ CHOICES = {
     "PG_POOL_SIZE": ["5", "9"],
 }
 OTHER_VARIABLES = ["MG_DB_HOST", "MG_DB_NAME", "MG_DB_USER", "PGHOST", "PGDATABASE", "V1", "V2", "V3"]
+REFERENCES = ["${V1}", "${V2}", "${MG_DATABASE_URL}", "${MG_ENV}", "${MG_DB_HOST}", "${PGDATABASE}", "${PGPORT}"]
 LIBPQ = {"host": "PGHOST", "dbname": "PGDATABASE", "port": "PGPORT", "user": "PGUSER"}
 
 
@@ -36,16 +37,18 @@ def level(r):
     result = {}
     if r.random() < 0.55:
         keys = [k for k in ("host", "dbname", "user", "password", "port") if r.random() < 0.4]
-        section = {k: r.choice(["h1", "h2", "d1", "d2", "${V1}", "${V2}"]) for k in keys}
+        section = {k: r.choice(["h1", "h2", "d1", "d2", "${V1}", "${V2}", "${MG_DB_HOST}", "${PGDATABASE}"]) for k in keys}
         if "port" in section:
             section["port"] = r.choice(["5432", "2222", "${V3}"])
         if r.random() < 0.25:
-            section["conninfo"] = r.choice(["postgresql://u@h1/d1", "postgresql://u@h2/d2", "${V1}", "postgresql://u@h1/${V2}"])
+            section["conninfo"] = r.choice(["postgresql://u@h1/d1", "postgresql://u@h2/d2", "${V1}", "postgresql://u@h1/${V2}", "${MG_DATABASE_URL}"])
         result["database"] = section
     if r.random() < 0.2:
         result["history_schema"] = r.choice(["one", "two", "${V1}"])
     if r.random() < 0.15:
         result["lock_id"] = r.choice([5, 7, "${MG_LOCK_ID}"])
+    if r.random() < 0.3:
+        result["hooks"] = {"pre_apply": f"echo {r.choice(REFERENCES)}"}
     return result
 
 

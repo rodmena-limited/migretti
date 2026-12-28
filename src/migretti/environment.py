@@ -160,9 +160,10 @@ def _stored(name: str) -> Optional[object]:
 
 
 def _is_disabled() -> bool:
-    """True if the switch of python-dotenv is set. Older releases do not know it."""
-    value = os.environ.get("PYTHON_DOTENV_DISABLED", "").casefold()
-    return value in ("1", "true", "t", "yes", "y")
+    """True if python-dotenv loads nothing. Releases before 1.2.0 have no switch."""
+    if not os.environ.get("PYTHON_DOTENV_DISABLED"):
+        return False
+    return load_dotenv(stream=io.StringIO("MIGRETTI")) is False
 
 
 def load_env_file() -> List[str]:
@@ -175,15 +176,18 @@ def load_env_file() -> List[str]:
     """
     with _lock:
         directory = os.getcwd()
-        paths = [] if _is_disabled() else _env_files(directory, within_project=True)
+        paths = _env_files(directory, within_project=True)
         _searched.setdefault(directory, set()).update(paths)
         unreadable = []
         for path in paths:
+            if _is_disabled():
+                break
             before = set(os.environ)
             try:
                 text = _text(path)
                 assignments = _assignments(text)
-                if any("\x00" in f"{name}{value}" for name, value in assignments):
+                new = [item for item in assignments if item[0] not in before]
+                if any("\x00" in f"{name}{value}" for name, value in new):
                     raise ValueError("NUL character")
                 load_dotenv(stream=io.StringIO(text))
             except (OSError, ValueError) as e:

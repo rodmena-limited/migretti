@@ -143,13 +143,20 @@ def database_section(source: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def database_settings(
-    source: Dict[str, Any], references: References, environ: Mapping[str, str]
+    source: Dict[str, Any],
+    references: References,
+    environ: Mapping[str, str],
+    values: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Return the connection settings. The variables of migretti replace the section."""
+    """Return the connection settings. The variables of migretti replace the section.
+
+    References in the section use the values. Their default is environ.
+    """
     url = environ.get("MG_DATABASE_URL")
     if url:
         return {"conninfo": url}
-    database: Dict[str, Any] = references.bind(section(source, "database"), environ)
+    known = environ if values is None else values
+    database: Dict[str, Any] = references.bind(section(source, "database"), known)
     port = database.get("port")
     if isinstance(port, str) and port.isdigit():
         database["port"] = int(port)
