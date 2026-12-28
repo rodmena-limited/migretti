@@ -1,7 +1,7 @@
 # #34: Close the known gaps in release 0.11.2
 
 - Ticket: issuedb #34
-- Status: in-progress
+- Status: closed 2026-12-28
 
 ## EARS SPEC
 
