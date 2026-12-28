@@ -41,7 +41,7 @@
 - [REQ-22] When migretti resets the session after a migration, migretti shall restore the role and the settings that the session had before this migration.
   - Why: a pooler in session mode applies the settings of the connection string with `SET`, and `RESET ALL` removed them. The second migration then ran in another schema.
 - [REQ-23] If variables from another directory give a project with its own database another target than a new process has, then migretti shall raise an error.
-  - Why: the target is the server, the database, the role and the history. The error names the variables and their files.
+  - Why: the target is the server, the database, the role, the history and the variables in hooks. The error names the variables and their files.
   - Why: the second project in one process used the database of the first one. A first version exchanged the variables instead. A review showed that this moved migrations to another database in three cases.
 - [REQ-24] If the new directory names no database, then migretti shall use the variables that are already loaded.
   - Why: a package that contains its own migrations changes to its directory and expects the database of the program.
@@ -60,9 +60,12 @@
   - Why: an error at this point marked a finished migration as unfinished.
 - [REQ-32] While the current directory stays the same, migretti shall keep each variable that it loaded from a `.env` file.
   - Why: a hook can remove the file. The command then changed its target.
-- [REQ-33] If variables from another directory would remove the production question of a project with its own database, then migretti shall raise an error.
+- [REQ-33] If variables from another directory would remove the production question that a new process asks, then migretti shall raise an error.
+  - Why: this includes a project that names no database but selects a production profile in its own `.env` file.
 - [REQ-34] If variables from another directory change only the lock id of a project with its own database, then migretti shall log a warning.
   - Why: two runners with different lock ids do not wait for each other. The target of the command is correct.
+- [REQ-35] If a project without a database of its own sets the history or a hook variable itself, then REQ-23 shall apply to these values.
+  - Why: the `.env` file of the second project is ignored for names that the first one has set.
 
 ## SYNTHESIS
 
@@ -131,3 +134,4 @@
 - [ ] REQ-32: not verified yet
 - [ ] REQ-33: not verified yet
 - [ ] REQ-34: not verified yet
+- [ ] REQ-35: not verified yet

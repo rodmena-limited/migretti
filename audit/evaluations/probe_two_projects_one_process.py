@@ -172,9 +172,10 @@ def check(p, expect):
             r.returncode == 0 and {"from_q", "from_q_service"} <= set(tables(url_b)),
             r,
         )
-        host, name_a = p.url.rsplit("/", 1)
-        project("r", {".env": f"DB_NAME={name_a}\nMG_DATABASE_URL={host}/${{DB_NAME}}\n"})
-        project("s", {".env": f"DB_NAME={other}\nMG_DATABASE_URL={host}/${{DB_NAME}}\n"})
+        base, mark, query = p.url.partition("?")
+        host, name_a = base.rsplit("/", 1)
+        project("r", {".env": f"DB_NAME={name_a}\nMG_DATABASE_URL={host}/${{DB_NAME}}{mark}{query}\n"})
+        project("s", {".env": f"DB_NAME={other}\nMG_DATABASE_URL={host}/${{DB_NAME}}{mark}{query}\n"})
         r = program("r", "unset=MG_DATABASE_URL", "s")
         expect(
             "a variable that fills the .env of the second project stops it",
@@ -207,6 +208,45 @@ def check(p, expect):
         expect(
             "the history of the first project is not used for the second one",
             stopped(r, "HISTORY", "w/.env") and "from_x" not in tables(p.url),
+            r,
+        )
+
+        shared = "history_schema: ${HISTORY}\nenvs:\n  production: {}\n  dev: {}\n"
+        project("host", {".env": f"MG_DATABASE_URL={p.url}\nMG_ENV=dev\nHISTORY=one\nLOCK=9\n", "mg.yaml": shared})
+        project("live", {".env": "MG_ENV=production\n", "mg.yaml": shared})
+        project("apart", {".env": "HISTORY=two\n", "mg.yaml": shared})
+        project("guest", {"mg.yaml": shared + "lock_id: ${LOCK}\n"})
+        r = program("host", "live")
+        expect("a project without a database keeps its question for production", stopped(r, "MG_ENV", "host/.env"), r)
+        r = program("host", "apart")
+        expect("a project without a database keeps its history", stopped(r, "HISTORY", "host/.env"), r)
+        r = program("host", f"set=MG_DATABASE_URL={p.url}", "guest")
+        expect(
+            "a history and a lock id that only the first project fills do not stop a project",
+            r.returncode == 0 and "from_guest" in tables(p.url),
+            r,
+        )
+
+        project("slow", {".env": f"MG_DATABASE_URL={p.url}\nPGOPTIONS=-c statement_timeout=0\n"})
+        project("path", {".env": f"MG_DATABASE_URL={p.url}\nPGOPTIONS=-c search_path=two\n"})
+        project("plain", {".env": f"MG_DATABASE_URL={p.url}\n"})
+        r = program("slow", "plain")
+        expect("options without a search_path do not stop a project", r.returncode == 0 and "from_plain" in tables(p.url), r)
+        r = program("path", "plain")
+        expect("a search_path of the first project stops the second one", stopped(r, "PGOPTIONS", "path/.env"), r)
+
+        project("hooked", {".env": "MG_ENV=dev\n", "mg.yaml": f"hooks:\n  pre_apply: rm .env\ndatabase:\n  conninfo: postgresql://other.invalid/x\nenvs:\n  dev:\n    database:\n      conninfo: {p.url}\n"})
+        r = program("slow", "unset=MG_DATABASE_URL", "hooked")
+        expect(
+            "a hook that removes the .env file of the second project does not stop it",
+            r.returncode == 0 and "from_hooked" in tables(p.url) and not os.path.exists(p.path("hooked", ".env")),
+            r,
+        )
+        project("sync", {".env": f"MG_DATABASE_URL={p.url}\nDATABASE_URL={url_b}\n", "mg.yaml": "hooks:\n  pre_apply: touch ran ${DATABASE_URL}\n"})
+        r = program("a", "sync")
+        expect(
+            "a hook does not get a variable of the first project",
+            stopped(r, "DATABASE_URL", "a/.env") and not os.path.exists(p.path("sync", "ran")),
             r,
         )
 

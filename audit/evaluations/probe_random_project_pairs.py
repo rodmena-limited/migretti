@@ -14,11 +14,11 @@ from migretti.config import load_config
 
 PAIRS = int(os.environ.get("AUDIT_PAIRS", "2000"))
 CHOICES = {
-    "MG_DATABASE_URL": ["", "postgresql://u@h1/d1", "postgresql://u@h2/d1", "postgresql://u@h1/${V1}", "${V2}", "postgresql://u@h1/${V3:-d9}"],
+    "MG_DATABASE_URL": ["", "postgresql://u@h1/d1", "postgresql://u@h2/d1", "postgresql://u@h1:5432/d1", "postgresql://u@h1/${V1}", "${V2}", "postgresql://u@h1/${V3:-d9}"],
     "MG_ENV": ["", "dev", "production", "default"],
     "MG_LOCK_ID": ["5", "6"],
-    "MG_DB_PORT": ["1111", "2222"],
-    "PGPORT": ["1111", "2222"],
+    "MG_DB_PORT": ["5432", "2222"],
+    "PGPORT": ["5432", "2222"],
     "PG_POOL_SIZE": ["5", "9"],
 }
 OTHER_VARIABLES = ["MG_DB_HOST", "MG_DB_NAME", "MG_DB_USER", "PGHOST", "PGDATABASE", "V1", "V2", "V3"]
@@ -27,7 +27,9 @@ LIBPQ = {"host": "PGHOST", "dbname": "PGDATABASE", "port": "PGPORT", "user": "PG
 
 def variables(r, most):
     names = r.sample([*CHOICES, *OTHER_VARIABLES], r.randint(0, most))
-    return {n: r.choice(CHOICES.get(n, ["", "h1", "h2", "d1", "d2", "${V3}"])) for n in names}
+    if names and r.random() < 0.15:
+        names.append(r.choice(names))
+    return [(n, r.choice(CHOICES.get(n, ["", "h1", "h2", "d1", "d2", "${V3}"]))) for n in names]
 
 
 def level(r):
@@ -36,14 +38,14 @@ def level(r):
         keys = [k for k in ("host", "dbname", "user", "password", "port") if r.random() < 0.4]
         section = {k: r.choice(["h1", "h2", "d1", "d2", "${V1}", "${V2}"]) for k in keys}
         if "port" in section:
-            section["port"] = r.choice(["1111", "2222", "${V3}"])
+            section["port"] = r.choice(["5432", "2222", "${V3}"])
         if r.random() < 0.25:
             section["conninfo"] = r.choice(["postgresql://u@h1/d1", "postgresql://u@h2/d2", "${V1}", "postgresql://u@h1/${V2}"])
         result["database"] = section
     if r.random() < 0.2:
         result["history_schema"] = r.choice(["one", "two", "${V1}"])
     if r.random() < 0.15:
-        result["lock_id"] = r.choice([5, 7])
+        result["lock_id"] = r.choice([5, 7, "${MG_LOCK_ID}"])
     return result
 
 
@@ -58,8 +60,10 @@ def describe(profile):
     if not database:
         return {"error": "no database"}
     name = profile or os.environ.get("MG_ENV") or ""
+    target = {k: str(database.get(k) or os.environ.get(v) or "") for k, v in LIBPQ.items()}
     return {
-        "target": {k: str(database.get(k) or os.environ.get(v) or "") for k, v in LIBPQ.items()},
+        "named": bool(target["host"] or target["dbname"]),
+        "target": {**target, "port": target["port"] or "5432", "dbname": target["dbname"] or target["user"]},
         "history": config.get("history_schema"),
         "production": name == "production",
     }
@@ -89,25 +93,31 @@ def in_new_process(environ, *steps):
 def compare(seed):
     r = random.Random(seed)
     with tempfile.TemporaryDirectory(prefix="mgpair_") as root:
-        for name, most in (("a", 5), ("b", 3)):
+        layout = r.choice([("a", "b"), ("a", "b"), ("a", "a/b"), ("a/b", "a")])
+        for name in dict.fromkeys([layout[0].split("/")[0], layout[1].split("/")[0]]):
             os.makedirs(f"{root}/{name}/.git")
+        for name, most in zip(layout, (5, 3)):
+            os.makedirs(f"{root}/{name}", exist_ok=True)
             with open(f"{root}/{name}/.env", "w", encoding="utf-8") as f:
-                f.writelines(f"{k}={v}\n" for k, v in variables(r, most).items())
+                f.writelines(f"{k}={v}\n" for k, v in variables(r, most))
             project = level(r)
             if r.random() < 0.6:
                 project["envs"] = {n: level(r) for n in ("dev", "production", "default") if r.random() < 0.75}
             with open(f"{root}/{name}/mg.yaml", "w", encoding="utf-8") as f:
                 json.dump(project, f)
-        environ = {k: v for k, v in variables(r, 2).items() if "$" not in v} if r.random() < 0.4 else {}
-        first, second = (f"{root}/a", None), (f"{root}/b", r.choice([None, None, None, "production"]))
+        environ = {k: v for k, v in variables(r, 2) if "$" not in v} if r.random() < 0.4 else {}
+        first, second = (f"{root}/{layout[0]}", None), (f"{root}/{layout[1]}", r.choice([None, None, None, "production"]))
 
-        alone = in_new_process(environ, second)[0]
+        alone, own = in_new_process(environ, second)
         together = in_new_process(environ, first, second)[0]
         unchecked = in_new_process(in_new_process(environ, first)[1], second)[0]
 
     if "target" not in alone:
+        production = (second[1] or own.get("MG_ENV")) == "production"
+        if production and not together.get("production", True):
+            return f"other target, seed {seed}: no question for production"
         return "no database of its own"
-    named = alone["target"]["host"] or alone["target"]["dbname"]
+    named = alone["named"]
 
     def same(result):
         return (

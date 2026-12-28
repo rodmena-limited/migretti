@@ -7,7 +7,7 @@ import re
 import select
 import stat
 import time
-from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Union
+from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -27,6 +27,7 @@ class _Loaded(NamedTuple):
 
 
 _loaded: Dict[str, _Loaded] = {}
+_files: Dict[str, List[Tuple[str, Optional[str]]]] = {}
 _pipes: Dict[str, str] = {}
 _failed_pipes: Dict[str, Exception] = {}
 _warned: Set[str] = set()
@@ -90,10 +91,11 @@ def _read_pipe(path: str) -> str:
         os.close(descriptor)
 
 
-def _content(path: str) -> Union[str, io.StringIO]:
-    """Return what python-dotenv can read: the path, or the text of a named pipe."""
+def _text(path: str) -> str:
+    """Return the content of a file, or that of a named pipe from its first read."""
     if not stat.S_ISFIFO(os.stat(path).st_mode):
-        return path
+        with open(path, encoding="utf-8") as f:
+            return f.read()
     if path in _failed_pipes:
         raise _failed_pipes[path]
     if path not in _pipes:
@@ -102,34 +104,30 @@ def _content(path: str) -> Union[str, io.StringIO]:
         except (OSError, ValueError) as e:
             _failed_pipes[path] = e
             raise
-    return io.StringIO(_pipes[path])
+    return _pipes[path]
 
 
-def _load(path: str) -> None:
-    content = _content(path)
-    if isinstance(content, str):
-        load_dotenv(content)
-    else:
-        load_dotenv(stream=content)
+def _assignments(text: str) -> List[Tuple[str, Optional[str]]]:
+    """Return the names and values of a .env file in order, also repeated names."""
+    try:
+        from dotenv.parser import parse_stream
+    except ImportError:
+        values = dotenv_values(stream=io.StringIO(text), interpolate=False)
+        return list(values.items())
+    return [(b.key, b.value) for b in parse_stream(io.StringIO(text)) if b.key]
 
 
 def _own_values(path: str, environ: Dict[str, str]) -> Dict[str, str]:
-    """Return what a .env file adds to these variables."""
-    content = _content(path)
-    if isinstance(content, str):
-        raw = dotenv_values(content, interpolate=False)
-    else:
-        raw = dotenv_values(stream=content, interpolate=False)
-    values: Dict[str, str] = {}
+    """Return what a loaded .env file adds to these variables."""
+    values: Dict[str, Optional[str]] = {}
 
     def resolve(match: "re.Match[str]") -> str:
         name = match.group(1)
-        return environ.get(name, values.get(name, match.group(2) or ""))
+        return environ.get(name, values.get(name, match.group(2))) or ""
 
-    for name, value in raw.items():
-        if value is not None:
-            values[name] = _REFERENCE.sub(resolve, value)
-    return {name: value for name, value in values.items() if name not in environ}
+    for name, value in _files[path]:
+        values[name] = value and _REFERENCE.sub(resolve, value)
+    return {n: v for n, v in values.items() if v is not None and n not in environ}
 
 
 def _stored(name: str) -> Optional[object]:
@@ -155,21 +153,30 @@ def load_env_file() -> List[str]:
     for path in paths:
         before = set(os.environ)
         try:
-            _load(path)
+            text = _text(path)
+            if "\x00" in text:
+                raise ValueError("NUL character")
+            load_dotenv(stream=io.StringIO(text))
         except (OSError, ValueError) as e:
             unreadable.append(path)
             _warn_unreadable(path, e)
             break
-        for name in set(os.environ) - before:
+        added = set(os.environ) - before
+        for name in added:
             _loaded[name] = _Loaded(_stored(name), path, directory)
+        if added or not any(entry.path == path for entry in _in_use().values()):
+            _files[path] = _assignments(text)
     _warn_ignored_file(paths)
     return unreadable
 
 
-def _is_unchanged(name: str) -> bool:
-    """True if the variable still has the value that migretti loaded."""
-    entry = _loaded.get(name)
-    return entry is not None and entry.stored is not None and _stored(name) is entry.stored
+def _in_use() -> Dict[str, _Loaded]:
+    """Return the variables that still have the value that migretti loaded."""
+    return {
+        name: entry
+        for name, entry in _loaded.items()
+        if entry.stored is not None and _stored(name) is entry.stored
+    }
 
 
 def loaded_elsewhere() -> Dict[str, str]:
@@ -177,29 +184,26 @@ def loaded_elsewhere() -> Dict[str, str]:
     directory = os.getcwd()
     return {
         name: entry.path
-        for name, entry in _loaded.items()
-        if entry.directory != directory and _is_unchanged(name)
+        for name, entry in _in_use().items()
+        if entry.directory != directory
     }
 
 
 def environment_without(names: Iterable[str]) -> Dict[str, str]:
     """Return the environment as it would be if the given variables were never loaded.
 
-    The .env files of the current directory are read again for this result.
+    The .env files of this directory count with the content that migretti loaded.
     """
     directory = os.getcwd()
-    removed = set(names)
-    removed.update(
-        name
-        for name, entry in _loaded.items()
-        if entry.directory == directory and _is_unchanged(name)
-    )
+    here = {n: entry for n, entry in _in_use().items() if entry.directory == directory}
+    removed = {*names, *here}
     environ = {name: value for name, value in os.environ.items() if name not in removed}
-    for path in _env_files(directory, within_project=True):
-        try:
-            environ.update(_own_values(path, environ))
-        except (OSError, ValueError):
+    paths = {entry.path for entry in here.values()}
+    paths.update(_env_files(directory, within_project=True))
+    for path in sorted(paths, key=len, reverse=True):
+        if path not in _files:
             break
+        environ.update(_own_values(path, environ))
     return environ
 
 
