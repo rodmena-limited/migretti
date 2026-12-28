@@ -1,6 +1,6 @@
 """Execution of migration SQL together with its history record."""
 
-from typing import Any, Callable, List, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Sequence, Tuple
 
 import psycopg
 from psycopg.errors import ActiveSqlTransaction, UnsafeNewEnumValueUsage
@@ -24,6 +24,56 @@ DOWN = "down"
 _RESET_SESSION = "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL"
 
 
+class _Session(NamedTuple):
+    """Settings that a RESET would lose, because a SET command made them.
+
+    A pooler in session mode applies the settings of a connection string with SET.
+    """
+
+    settings: Dict[str, str]
+    authorization: str
+    role: str
+
+    @classmethod
+    def read(cls, conn: psycopg.Connection[Any]) -> "_Session":
+        rows = conn.execute(
+            """
+            SELECT name, setting FROM pg_catalog.pg_settings
+            WHERE source = 'session' AND context IN ('user', 'superuser')
+              AND name NOT IN ('transaction_deferrable', 'transaction_isolation',
+                               'transaction_read_only')
+            """
+        ).fetchall()
+        row = conn.execute(
+            "SELECT session_user::text, pg_catalog.current_setting('role')"
+        ).fetchone()
+        return cls(dict(rows), *(row or ("", "none")))
+
+    def restore(self, conn: psycopg.Connection[Any]) -> None:
+        conn.execute(_RESET_SESSION)
+        encoding = self.settings.get("client_encoding")
+        if encoding is not None:
+            _set(conn, "client_encoding", encoding)
+        current = conn.execute(
+            "SELECT name, setting FROM pg_catalog.pg_settings WHERE name = ANY(%s)",
+            (list(self.settings),),
+        ).fetchall()
+        for name, value in self.settings.items():
+            if (name, value) not in current:
+                _set(conn, name, value)
+        for name, value in (
+            ("session_authorization", self.authorization),
+            ("role", self.role),
+        ):
+            row = conn.execute("SELECT pg_catalog.current_setting(%s)", (name,)).fetchone()
+            if row and row[0] != value:
+                _set(conn, name, value)
+
+
+def _set(conn: psycopg.Connection[Any], name: str, value: str) -> None:
+    conn.execute("SELECT pg_catalog.set_config(%s, %s, false)", (name, value))
+
+
 def section_script(migration: Migration, direction: str) -> str:
     """Return the SQL of one section. Raises ValueError if it cannot run as declared."""
     script = migration.up if direction == UP else migration.down
@@ -35,6 +85,7 @@ def section_script(migration: Migration, direction: str) -> str:
 
 
 def _execute_in_transaction(conn: psycopg.Connection[Any], script: str) -> None:
+    session = _Session.read(conn)
     if has_statements(script):
         conn.execute(script)
     if conn.info.transaction_status != TransactionStatus.INTRANS:
@@ -42,10 +93,12 @@ def _execute_in_transaction(conn: psycopg.Connection[Any], script: str) -> None:
             "The SQL ended the transaction it ran in, so part of it may be committed. "
             "Check the database before you continue."
         )
-    conn.execute(_RESET_SESSION)
+    session.restore(conn)
 
 
-def _execute_statements(conn: psycopg.Connection[Any], script: str) -> None:
+def _execute_statements(
+    conn: psycopg.Connection[Any], script: str, session: _Session
+) -> None:
     for statement in split_statements(script):
         conn.execute(statement.text)
     if conn.info.transaction_status != TransactionStatus.IDLE:
@@ -53,28 +106,29 @@ def _execute_statements(conn: psycopg.Connection[Any], script: str) -> None:
             "The SQL opened a transaction with BEGIN and did not commit it; PostgreSQL "
             "discards that part."
         )
-    conn.execute(_RESET_SESSION)
+    session.restore(conn)
 
 
 def _run_marked(
     history: History, mig_id: str, script: str, finish: Callable[[], None]
 ) -> None:
     conn = history.conn
+    session = _Session.read(conn)
     try:
-        _execute_statements(conn, script)
+        _execute_statements(conn, script, session)
         with conn.transaction():
             finish()
     except BaseException:
-        _mark_failed(history, mig_id)
+        _mark_failed(history, mig_id, session)
         raise
 
 
-def _mark_failed(history: History, mig_id: str) -> None:
+def _mark_failed(history: History, mig_id: str, session: _Session) -> None:
     conn = history.conn
     try:
         if conn.info.transaction_status != TransactionStatus.IDLE:
             conn.rollback()
-        conn.execute(_RESET_SESSION)
+        session.restore(conn)
         history.set_status(mig_id, FAILED)
     except psycopg.Error as e:
         logger.warning(

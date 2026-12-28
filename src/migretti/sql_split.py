@@ -182,9 +182,9 @@ def _is_plain(statement: Statement, heads: Tuple[str, ...]) -> bool:
 
 
 def refuse_nul(sql: str, label: str) -> None:
-    """Raise ValueError if the SQL contains a NUL character."""
+    """Raise ValueError if SQL follows a NUL character."""
     position = sql.find("\x00")
-    if position >= 0:
+    if position >= 0 and sql[position:].strip("\x00 \t\r\n"):
         line = sql.count("\n", 0, position) + 1
         raise ValueError(
             f"{label} contains a NUL character in line {line} of its SQL. PostgreSQL "
@@ -195,7 +195,7 @@ def refuse_nul(sql: str, label: str) -> None:
 def transactional_script(sql: str, label: str) -> str:
     """Return the SQL to run inside a transaction that the caller controls.
 
-    Raises ValueError if the script contains a NUL character, or transaction commands
+    Raises ValueError if SQL follows a NUL character, or for transaction commands
     other than one plain BEGIN and COMMIT pair around all other statements.
     """
     refuse_nul(sql, label)

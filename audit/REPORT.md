@@ -60,14 +60,37 @@ Tests with the real callers of migretti found seven faults in the first versions
 6. A new variable `MG_HISTORY_SCHEMA` selected the schema of the history. stabilize documents the same name for its own history. A project that sets it for stabilize would have run its own migrations a second time. The variable is gone, and the schema can only be set in `mg.yaml`. `foreign_history_variable` checks this.
 7. A package that wraps migretti removes `MG_ENV` and then works in its own directory below `site-packages`. The search for `.env` left the virtual environment, found the file of the surrounding project and set the variable again. The search now ends at `site-packages`, and `embedded_package` checks this.
 
+## Follow-up for 0.11.1 and 0.11.2
+
+0.11.0 refused a file in which a marker appears again after an empty section. 0.10.0 accepts such files. 0.11.1 accepts them again (`repeated_marker`).
+
+The findings below were confirmed on the published 0.11.1 and are fixed in 0.11.2. The requirements are in `SPECS/34-gaps-found-before-0-11-2.md`. The new probes fail on 0.11.1 and pass on 0.11.2, except `other_history_is_only_read`, which guards the new code.
+
+| Finding | Probe |
+|---|---|
+| A command for production without `--yes` waits for an answer without a limit if its input stays open but nobody types. A deployment then hangs. | `confirmation_without_terminal` |
+| A `.env` file that the user cannot read stops every command, also if `MG_DATABASE_URL` is set. 0.10.0 ran in this case, so this was an upgrade break. | `unreadable_dotenv` |
+| PostgreSQL receives SQL only up to a NUL character. migretti ran the first part and recorded the whole migration as applied. | `nul_character` |
+| In a database with the encoding `SQL_ASCII`, `mg apply` fails. 0.10.0 fails there from the second run on. | `database_encodings` |
+| A mistyped `history_schema` creates a new schema, and every migration runs a second time. | `history_in_another_schema` |
+| If a changed `search_path` hides the history, every migration runs a second time without any message. 0.11.2 logs a warning. It does not stop, because a database with one history for each tenant looks the same. | `history_in_another_schema` |
+| `mg status` prints `Pending: 0` next to an unfinished migration, and scripts read only this line. `mg status --check` reports the state as an exit status. | `status_for_scripts` |
+| The `database` section of a profile replaces the section at the top of `mg.yaml`, and keys such as `options` are lost without a message. | `replaced_profile_keys` |
+
 ## Closing statement
 
-**What was exercised.** The built wheel ran in seven combinations of Python 3.8 to 3.14, psycopg 3.2.0 and 3.3.11, and PostgreSQL 14, 16, 17 and 18, two of them over TLS 1.3. In each combination the tests and all 48 probes passed, with up to ten runners at the same time. Upgrades were tested from 0.9.0 to 0.9.5 and from 0.10.0 in six schema layouts. The first release on PyPI, 0.0.1, contains no migration code.
+**What was exercised for 0.11.0.** The built wheel ran in seven combinations of Python 3.8 to 3.14, psycopg 3.2.0 and 3.3.11, and PostgreSQL 14, 16, 17 and 18, two of them over TLS 1.3. In each combination the tests and all 48 probes passed, with up to ten runners at the same time. Upgrades were tested from 0.9.0 to 0.9.5 and from 0.10.0 in six schema layouts. The first release on PyPI, 0.0.1, contains no migration code.
 
 The migrations of 35 projects that use migretti were applied to empty databases with 0.10.0 and with 0.11.0. 888 of 895 migrations ran, and `pg_dump` gave the same schema and data apart from timestamps and one random UUID. 779 of them were rolled back again with the same result. The migration tests of stabilize pass with both releases, and so does the deployment check mentioned above. The project with the wrapper package from point 7 ran 221 tests of its own against a release candidate on PostgreSQL 16, 17 and 18, and all of them passed.
 
 In two projects the dry run of all migrations on an empty database fails, because later migrations need an index that a non-transactional migration creates. The error message says so.
 
-**What was not tested.** No run used a database of production size, so there are no numbers for lock times or for long migrations. Logical replication, partitioned history tables, Windows and macOS were not tested. Connections through PgBouncer were not tested. The README says that transaction pooling does not work, which follows from how session locks work and not from a test. A server that fails over during a migration was not tested. The last seven migrations of one project were not compared, because they refuse to run before a manual step in the application.
+**What was exercised for 0.11.2.** The built wheel ran in eight combinations: Python 3.8 to 3.14 and the release candidate of 3.15, psycopg 3.2.0, 3.2.13 and 3.3.11, and PostgreSQL 14 to 19, two of them over TLS 1.3. In each combination 263 tests and all 57 probes passed, including upgrades from 0.10.0 and 0.11.1. 26 deliberate faults were put into the new code one by one, and the probes and tests found all of them.
+
+The migrations of 48 checkouts were applied to empty databases with 0.10.0 and with 0.11.2. Both releases applied the same 1,302 migrations. 11 checkouts stop part of the way with both releases, most of them because the test server lacks their roles and rights. `pg_dump` gave the same result for 46 checkouts. The other two are a project that sets `history_schema`, which 0.10.0 does not know, and a test project of migretti with a migration that fails on purpose. With 0.11.1, the output of `apply`, `status`, `list`, `verify`, the dry run and `rollback` is the same for all 48. One error message of two checkouts lists table names in an order that their migration does not fix.
+
+Five runners started at the same time through PgBouncer in session mode, and each migration ran once. In transaction mode two runners were active at the same time, so the lock gives no protection there. When the server ends the connection during a transactional migration, the migration is rolled back and the next run applies it. During a non-transactional one, the next run stops and reports the unfinished migration. A migration file of 28 MB with 400,000 `INSERT` statements was applied and rolled back with at most 316 MB of memory.
+
+**What was not tested.** No run used a database of production size, so there are no numbers for lock times or for long migrations. Logical replication, partitioned history tables, Windows and macOS were not tested. On Windows the question for production still waits without a limit. A server that fails over during a migration was not tested. The last seven migrations of one project were not compared, because they refuse to run before a manual step in the application.
 
 **What remains uncertain.** During an upgrade, runners of 0.10.0 and 0.11.0 can meet on one database. A waiting 0.10.0 runner still holds a snapshot and can still cause the deadlock. 0.10.0 also does not know the status `running`, so it does not stop at a migration that 0.11.0 left unfinished. The scanner was compared with PostgreSQL's own parser on 61,627 statements, but psql commands and variables inside migration files are outside its scope.

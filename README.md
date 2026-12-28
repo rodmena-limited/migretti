@@ -65,7 +65,15 @@ With `MG_DATABASE_URL` set you do not need an `mg.yaml` at all. Percent-encode s
 
 Migretti also reads `.env` files, from the current directory up to the root of the Git repository. Variables that are already set win, then the nearest file. Outside a Git repository the search goes up to the root of the file system. When Migretti runs inside `site-packages` or `dist-packages`, the search ends there.
 
-If a `.env` file cannot be read, for example because it belongs to another user, Migretti stops, because the file may name the database. If `MG_DATABASE_URL` is already set, in the environment or in a nearer `.env` file, Migretti logs a warning and continues.
+If a `.env` file cannot be read, for example because it belongs to another user, the file may name another database. Migretti then continues with a warning only if the environment names the database. This is the case if one of these is set, in the environment or in a nearer `.env` file:
+
+- `MG_DATABASE_URL`
+- `MG_DB_HOST` and `MG_DB_NAME`
+- the variables that `conninfo`, `host` or `dbname` in `mg.yaml` refer to
+
+In all other cases, also if `mg.yaml` contains a fixed connection string, Migretti stops and names the file. It also stops if neither `--env` nor `MG_ENV` is given and a profile has its own `history_schema`, because the file may select this profile.
+
+A `.env` file can be a named pipe, as some password managers create it. Migretti reads it once and waits up to 10 seconds for its content.
 
 If `--env` or `MG_ENV` names a profile that is missing under `envs:`, Migretti stops with an error.
 
@@ -118,7 +126,7 @@ Each migration runs in its own transaction, together with its row in the history
 
 Because Migretti controls that transaction, it refuses a migration that contains `COMMIT`, `ROLLBACK` or `PREPARE TRANSACTION`. One `BEGIN` and one `COMMIT` around the whole section are accepted. Savepoints work: `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT`.
 
-After each migration Migretti resets the role and all settings of the session. A `SET search_path` or `SET ROLE` in one file has no effect on the next file. Roles and settings from the connection string stay in force.
+After each migration Migretti resets the role and all settings of the session. A `SET search_path` or `SET ROLE` in one file has no effect on the next file. Roles and settings from the connection string stay in force, also behind a pooler in session mode, which applies them with `SET`. Parameters of your own with a dot in the name, such as `app.tenant`, are lost after the first migration if a pooler sets them.
 
 The file may contain only the marker lines `-- migrate: up`, `-- migrate: down` and `-- migrate: no-transaction`. If a marker is misspelled, if it appears again after a section with SQL, or if SQL stands before the first marker, `mg apply` refuses the file before it changes anything.
 
@@ -259,7 +267,7 @@ Migretti keeps the original files in `migrations/.squash_backup`. It refuses to 
 
 For environments named `prod`, `production` or `live`, Migretti asks for confirmation before `apply`, `up`, `rollback`, `down`, `fix`, `seed` and dry runs. Pass `--yes` to skip the question, and always do so in CI.
 
-Without `--yes` Migretti reads the answer from the standard input. In a terminal it waits until you answer. Without a terminal it stops with an error if the input is empty or closed, or if no answer arrives within 60 seconds. In each of these cases, and if you answer "no", nothing runs and the exit status is 1.
+Without `--yes` Migretti reads the answer from the standard input. In a terminal it waits until you answer. Without a terminal it stops with an error if the input is empty or closed, or if no answer arrives within 60 seconds. The limit of 60 seconds does not exist on Windows, and not in a program that calls Migretti from another thread or uses the timer signal itself. In each of these cases, and if you answer "no", nothing runs and the exit status is 1.
 
 Migretti recognises production only by the name of the environment. It does not look at the host or the database. If the connection comes from `MG_DATABASE_URL` and no environment is selected, `mg down` and `mg rollback 1` run without a question. To be asked, add a profile named `production` to `mg.yaml` and select it with `--env` or `MG_ENV`. The connection can still come from `MG_DATABASE_URL`.
 
@@ -285,9 +293,9 @@ The setting also works when the connection comes from `MG_DATABASE_URL`. There i
 
 Set it if several projects or tenants share a database, or if a migration creates a schema that comes first in the `search_path`. Otherwise Migretti would start a second, empty history in that schema and run your migrations again. To prevent this, it stops when it finds the history of your migrations in a later schema of the `search_path`, and the error names this setting. When the new schema is the one named after the database user and the recorded checksums match your files, Migretti continues with the existing history.
 
-If `history_schema` names a schema that does not exist, Migretti creates it for a new project. If another schema already has the history of your migrations, Migretti stops, because the name is probably mistyped. For a separate history, for example for another tenant, create the schema first.
+If `history_schema` names a schema that does not exist, Migretti creates it for a new project. If another schema already has the history of your migrations, the name is probably mistyped, and Migretti stops. For another tenant with a separate history, name the new schema in the `search_path` of the connection as well, or create it first. Migretti then starts the history and logs a warning.
 
-Migretti also logs a warning when it starts a new history in an existing schema while another one lists the same migrations. Check the `search_path` when you see it. A migration that changes the `search_path` of the database user has this effect on the next run.
+Migretti logs the same warning whenever it starts a new history while another one lists the same migrations. Check the `search_path` when you see it. A migration that changes the `search_path` of the database user has this effect on the next run.
 
 ### 5.9. Logging
 
@@ -313,6 +321,8 @@ print(get_migration_status())
 The functions read `mg.yaml` and `migrations/` in the current directory and raise `RuntimeError`, `ValueError`, `OSError` or `psycopg.Error` when they fail. In an asynchronous program, call them from a thread, because they block.
 
 The functions read `.env` files each time they load the configuration. If your program must not use the profile of the surrounding project, set `MG_ENV=default`. Removing `MG_ENV` is not enough, because a `.env` file can set it again.
+
+If a program changes to the directory of another project between two calls, Migretti reads the `.env` files of the new directory and removes the `MG_` variables that came from the old one. If the new project names no database at all, Migretti uses the one from before and logs a warning.
 
 Other programs import the names below. They stay, and so do their parameters:
 
@@ -348,7 +358,7 @@ Check these points before you upgrade:
 
 - **libpq.** Releases up to 0.9.4 installed a copy of `libpq` with `psycopg[binary]`. Now the system must provide it.
 - **sqlparse.** Migretti no longer installs `sqlparse`. If your own code imports it, add it to the dependencies of your project.
-- **`.env`.** Migretti no longer reads a `.env` file outside your repository. Earlier releases looked above the directory where the package is installed. If such a file contains `MG_` variables, Migretti names it in a warning. The `.env` files of your own repository are now always read, so check whether one of them sets `MG_DATABASE_URL`, because that variable wins over `mg.yaml`. In 0.11.0 and 0.11.1 a `.env` file that cannot be read stopped every command.
+- **`.env`.** Migretti no longer reads a `.env` file outside your repository. Earlier releases looked above the directory where the package is installed. If such a file contains `MG_` variables, Migretti names it in a warning. The `.env` files of your own repository are now always read, so check whether one of them sets `MG_DATABASE_URL`, because that variable wins over `mg.yaml`. If one of them cannot be read and the environment does not name the database, Migretti stops, even if `mg.yaml` contains a fixed connection string. Releases before 0.11.0 often ignored such a file. In 0.11.0 and 0.11.1 it stopped every command.
 - **Transaction commands.** A migration or seed with `COMMIT`, `ROLLBACK` or `PREPARE TRANSACTION` inside is refused. Earlier releases ran it and could leave it half applied. Savepoints still work. This concerns migrations that you still have to apply, the files from which you build a new database, and the `down` SQL of a rollback.
 - **Session settings.** A `SET` in one migration no longer affects the ones after it. If your migrations rely on that, a new database will differ from your existing ones. Put the `SET` into the files that need it, or into the connection string.
 - **Markers.** A misspelled `-- migrate:` line is an error, and so is a second `up` or `down` marker after a section that contains SQL. Earlier releases ignored both. A repeated marker after an empty section is accepted from 0.11.1 on.

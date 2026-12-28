@@ -13,18 +13,18 @@
 - [REQ-04] If standard input is closed, then migretti shall exit with status 1 and name the option `--yes`.
 - [REQ-05] The confirmation question of migretti shall use only ASCII characters around the environment name.
   - Why: an output that is not UTF-8 stopped the command with an encoding error before the question.
-- [REQ-06] If a `.env` file cannot be read and `MG_DATABASE_URL` is already set, then migretti shall log a warning that names the file and continue.
-  - Why: 0.10.0 did not read a `.env` file outside the tree of the installed package. 0.11.0 and 0.11.1 stop with "Permission denied".
-- [REQ-07] If a `.env` file cannot be read and `MG_DATABASE_URL` is not set, then commands that connect shall exit with status 1 and name the file.
-  - Why: the unread file can name another database than a `.env` file further up. The variable is already set if the environment or a nearer `.env` file sets it.
+- [REQ-06] If a `.env` file cannot be read and the environment names the database, then migretti shall log a warning that names the file and continue.
+  - Why: 0.10.0 did not read a `.env` file outside the tree of the installed package. 0.11.0 and 0.11.1 stop with "Permission denied". The environment names the database with `MG_DATABASE_URL`, with `MG_DB_HOST` and `MG_DB_NAME`, or with the variables of `mg.yaml`. A service manager often reads the file and passes its variables on.
+- [REQ-07] If a `.env` file is unreadable and the environment names no database, then commands that connect shall exit with status 1 and name the file.
+  - Why: the unread file can name another database than `mg.yaml` or a `.env` file further up. Many projects have a fixed development database in `mg.yaml`.
 - [REQ-08] If a `.env` file cannot be read, then `mg create` shall still create the migration file.
-- [REQ-09] If SQL that is due to run contains a NUL character, then migretti shall exit with status 1 before it executes any SQL.
+- [REQ-09] If SQL that is due to run continues after a NUL character, then migretti shall exit with status 1 before it executes any SQL.
   - Why: the client library ends the text at this character. migretti ran the first part and recorded the whole migration.
-- [REQ-10] When migretti opens a connection without a configured client encoding, migretti shall set the client encoding to `UTF8`.
-  - Why: in a `SQL_ASCII` database the names of schemas and migrations arrived as bytes, and `mg apply` failed.
-- [REQ-11] If `history_schema` names a missing schema and another history has a matching checksum, then migretti shall exit with status 1 without changes.
-  - Why: a typing error in the name created the schema and ran each migration again.
-- [REQ-12] If `history_schema` names a missing schema and no other history has a matching checksum, then `mg apply` shall create the schema.
+- [REQ-10] If the server reports the client encoding `SQL_ASCII`, then migretti shall set the client encoding of the session to `UTF8`.
+  - Why: in a `SQL_ASCII` database the names of schemas and migrations arrived as bytes, and `mg apply` failed. Other encodings stay, because `COPY` reads files of the server in the client encoding.
+- [REQ-11] If a missing `history_schema` is outside the `search_path` and another history has a matching checksum, then migretti shall exit with status 1 without changes.
+  - Why: a typing error in the name created the schema and ran each migration again. The `search_path` of a new tenant names its schema.
+- [REQ-12] If `history_schema` names a missing schema and REQ-11 does not apply, then `mg apply` shall create the schema.
 - [REQ-13] When migretti starts a new history while another readable history has a matching checksum, migretti shall log a warning that names both schemas.
   - Why: a changed `search_path` hides the history. One history for each tenant looks the same, so an error would stop valid projects.
 - [REQ-14] If `mg verify` finds no history, then `mg verify` shall log a warning that nothing was compared.
@@ -38,6 +38,21 @@
 - [REQ-20] Where `MG_DATABASE_URL` is set or the profile contains `conninfo`, migretti shall not log the warning of REQ-19.
 - [REQ-21] The migretti package shall keep the names that the README lists as its Python interface.
   - Why: other programs import them.
+- [REQ-22] When migretti resets the session after a migration, migretti shall restore the role and the settings that the session had before this migration.
+  - Why: a pooler in session mode applies the settings of the connection string with `SET`, and `RESET ALL` removed them. The second migration then ran in another schema.
+- [REQ-23] When the current directory changes between two calls, migretti shall remove the `MG_` variables that it loaded from `.env` files outside the new search.
+  - Why: the second project in one process used the database of the first one.
+- [REQ-24] If the new directory names no database, then migretti shall use the database variables from before and log a warning.
+  - Why: a package that contains its own migrations changes to its directory and expects the database of the program.
+- [REQ-25] Where a `.env` file is a named pipe, migretti shall read it once in each process.
+  - Why: 0.10.0 reads such files. 0.11.0 and 0.11.1 ignored them and used the database in `mg.yaml`.
+- [REQ-26] If a named pipe delivers no complete content within 10 seconds, then migretti shall treat the file as unreadable.
+- [REQ-27] If a `.env` file is unreadable, no profile is given, and one has its own `history_schema`, then commands that connect shall exit with status 1.
+  - Why: the file can select this profile with `MG_ENV`. Without it the migrations run again in another history.
+- [REQ-28] When a program has read ahead on standard input or has replaced the function `input`, migretti shall take the answer from there.
+  - Why: this works with 0.10.0 and 0.11.1, for example in a notebook.
+- [REQ-29] While 400 other histories without a match exist, `mg status` shall finish within 3 seconds.
+  - Why: the search read each migration file again for each history. The number of histories and the time are chosen for the test and come from no requirement of a user.
 
 ## SYNTHESIS
 
@@ -51,17 +66,20 @@
 
 ### Solution Domains
 
-- Timed read: `select` on the file descriptor, one byte at a time, so that a second question can read its own answer (REQ-01, REQ-02).
+- Timed read: the interval timer of the process ends a blocked `input` call. Buffers and replaced functions keep their effect (REQ-01, REQ-02, REQ-28).
 - Fail closed where the target of the command is in doubt, continue where the caller named the target (REQ-06, REQ-07).
 - Input validation at the point where a section becomes a script (REQ-09).
-- Read-only search through the system catalog with a savepoint and `NOWAIT` (REQ-11, REQ-13).
+- Read-only search through the system catalog with a savepoint and `NOWAIT`. The checksums of the files are computed once (REQ-11, REQ-13, REQ-29).
+- Save and restore of the session state instead of a reset to defaults (REQ-22).
+- Ownership of a value: migretti removes a variable only while the environment still holds the object that migretti stored (REQ-23, REQ-24).
 - Exit codes outside the values 1 and 2, which mean an error and a wrong option (REQ-15 to REQ-17).
 
 ### Alternatives
 
 - Confirmation. [CHOSEN: time limit without a terminal (REQ-01, REQ-02)] [REJECTED: refuse each input that is not a terminal; it breaks scripts that pipe `yes` (REQ-02)]
-- Unreadable `.env`. [CHOSEN: continue only with `MG_DATABASE_URL` (REQ-06, REQ-07)] [REJECTED: always continue; the command could reach the wrong database (REQ-07)] [REJECTED: always stop; it breaks the upgrade from 0.10.0 (REQ-06)]
-- History in another schema. [CHOSEN: error for a missing schema, warning in other cases (REQ-11, REQ-13)] [REJECTED: error in each case; it stops projects with one history for each tenant (REQ-13)]
+- Reading the answer. [CHOSEN: `input` with a timer (REQ-28)] [REJECTED: `select` and `os.read`; an independent review showed that it loses text which Python has already buffered (REQ-28)]
+- Unreadable `.env`. [CHOSEN: continue only if the environment names the database (REQ-06, REQ-07)] [REJECTED: accept a fixed database in `mg.yaml`; it is often the development database (REQ-07)] [REJECTED: always continue; the command could reach the wrong database (REQ-07)] [REJECTED: always stop; it breaks the upgrade from 0.10.0 (REQ-06)]
+- History in another schema. [CHOSEN: error for a missing schema that the `search_path` does not name, warning in other cases (REQ-11, REQ-13)] [REJECTED: error in each case; it stops projects with one history for each tenant (REQ-13)]
 - Rollback of one migration without a profile name. [CHOSEN: describe it in the README] [REJECTED: ask a question; it breaks scripts that roll back test databases without `--yes`]
 - `database` section of a profile. [CHOSEN: warning (REQ-19)] [REJECTED: merge the sections; it changes the connection of existing projects]
 
@@ -88,3 +106,11 @@
 - [ ] REQ-19: not verified yet
 - [ ] REQ-20: not verified yet
 - [ ] REQ-21: not verified yet
+- [ ] REQ-22: not verified yet
+- [ ] REQ-23: not verified yet
+- [ ] REQ-24: not verified yet
+- [ ] REQ-25: not verified yet
+- [ ] REQ-26: not verified yet
+- [ ] REQ-27: not verified yet
+- [ ] REQ-28: not verified yet
+- [ ] REQ-29: not verified yet

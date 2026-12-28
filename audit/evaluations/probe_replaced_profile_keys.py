@@ -48,5 +48,13 @@ def check(p, expect):
             r,
         )
 
+    p.write("mg.yaml", "database: ${UNUSED}\nenvs:\n  dev:\n    database:\n      conninfo: ${TARGET}\n")
+    r = p.mg("status", "--env", "dev", env={"MG_DATABASE_URL": None, "TARGET": p.url})
+    expect("a top-level section that is not in use cannot stop the command", r.returncode == 0, r)
+    for label, top in (("no top-level section", ""), ("a top-level section that is a text", "database: ${UNUSED}\n")):
+        p.write("mg.yaml", f"{top}envs:\n  dev:\n    database: {{{base}{tls}}}\n")
+        r = p.mg("status", "--env", "dev", env=none)
+        expect(f"{label}: the command runs without a warning", r.returncode == 0 and "WARNING" not in r.stdout, r)
+
 
 run("Settings that a profile drops are named", check)

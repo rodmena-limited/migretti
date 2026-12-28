@@ -2,6 +2,7 @@
 
 import getpass
 import os
+import re
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import psycopg
@@ -20,6 +21,7 @@ RUNNING = "running"
 ROLLING_BACK = "rolling_back"
 FAILED = "failed"
 
+_PATH_ELEMENT = re.compile(r'("(?:[^"]|"")*")|([^,\s"]+)')
 _REQUIRED_COLUMNS = {"id", "name", "applied_at", "checksum"}
 
 
@@ -37,6 +39,18 @@ def _performed_by() -> str:
         except (OSError, KeyError, ImportError):
             continue
     return "system"
+
+
+def _local_checksums() -> Tuple[List[str], List[str]]:
+    ids, checksums = [], []
+    for mig_id, _, path in get_migration_files():
+        try:
+            checksum = calculate_checksum(read_file(path))
+        except (OSError, RuntimeError, ValueError):
+            continue
+        ids.append(mig_id)
+        checksums.append(checksum)
+    return ids, checksums
 
 
 def _schemas_with_history(conn: psycopg.Connection[Any]) -> List[str]:
@@ -81,7 +95,8 @@ class History:
             history = cls(conn, schema)
             if history._columns(TABLE):
                 return history
-            other = None if history._schema_exists() else history._other_history()
+            expected = history._schema_exists() or history._in_search_path()
+            other = None if expected else history._other_history()
             if other:
                 raise RuntimeError(
                     f"history_schema in mg.yaml names the schema '{schema}', which does "
@@ -153,19 +168,26 @@ class History:
             """,
             (TABLE, self.schema),
         ).fetchall()
+        if not rows:
+            return None
+        ids, checksums = _local_checksums()
         for (name,) in rows:
-            other = History(self.conn, name)
+            table = sql.Identifier(name, TABLE)
             try:
                 with self.conn.transaction(force_rollback=True):
                     self.conn.execute(
-                        sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE NOWAIT").format(
-                            other.table
-                        )
+                        sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE NOWAIT").format(table)
                     )
-                    overlap = other._overlap_with_files()
-            except (psycopg.Error, RuntimeError, ValueError):
+                    match = self.conn.execute(
+                        sql.SQL(
+                            "SELECT 1 FROM {} WHERE (id::text, checksum::text) IN "
+                            "(SELECT * FROM unnest(%s::text[], %s::text[])) LIMIT 1"
+                        ).format(table),
+                        (ids, checksums),
+                    ).fetchone()
+            except psycopg.Error:
                 continue
-            if overlap == "content":
+            if match:
                 return str(name)
         return None
 
@@ -256,6 +278,18 @@ class History:
             "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s", (self.schema,)
         ).fetchone()
         return row is not None
+
+    def _in_search_path(self) -> bool:
+        """True if the search_path of the connection names this schema."""
+        row = self.conn.execute(
+            "SELECT current_setting('search_path'), current_user::text"
+        ).fetchone()
+        path, user = row if row else ("", "")
+        for quoted, plain in _PATH_ELEMENT.findall(path):
+            name = quoted[1:-1].replace('""', '"') if quoted else plain.lower()
+            if (user if name == "$user" else name) == self.schema:
+                return True
+        return False
 
     def _create_schema(self) -> None:
         if not self._schema_exists():

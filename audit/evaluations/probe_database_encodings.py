@@ -1,3 +1,5 @@
+import os
+
 import psycopg
 from psycopg import sql
 
@@ -53,11 +55,36 @@ def check(p, expect):
                     used = conn.execute(
                         "SELECT e, (SELECT t FROM a) FROM client"
                     ).fetchall()
-                expect(
-                    "PGCLIENTENCODING keeps its effect",
-                    used == [("LATIN1", "Größe")],
-                    used,
+                expect("PGCLIENTENCODING keeps its effect", used == [("LATIN1", "Größe")], used)
+                p.migration(
+                    "0003_copy.sql",
+                    "CREATE TABLE copied (t text);\n"
+                    "SELECT lo_from_bytea(4711, '\\x636166e90a'::bytea);\n"
+                    "SELECT lo_export(4711, '/tmp/probe_latin1.txt');\n"
+                    "COPY copied FROM '/tmp/probe_latin1.txt';\nSELECT lo_unlink(4711);",
                 )
+                r = p.mg("apply", url=url)
+                with psycopg.connect(url, client_encoding="UTF8") as conn:
+                    copied = conn.execute("SELECT to_regclass('copied')::text").fetchall()
+                    if copied == [("copied",)]:
+                        copied = conn.execute("SELECT t FROM copied").fetchall()
+                expect(
+                    "COPY reads a file of the server in the encoding of the database",
+                    copied == [("café",)],
+                    r,
+                )
+                os.remove(p.path("migrations", "0002_client.sql"))
+                os.remove(p.path("migrations", "0003_copy.sql"))
+            if encoding == "UTF8":
+                p.mg("apply", url=url)
+                p.migration(
+                    "0004_option.sql",
+                    "CREATE TABLE option AS SELECT current_setting('client_encoding') AS e;",
+                )
+                p.mg("apply", url=database_url(name, query="options=-cclient_encoding%3DLATIN9"))
+                with psycopg.connect(url) as conn:
+                    used = conn.execute("SELECT e FROM option").fetchall()
+                expect("an encoding in the options keeps its effect", used == [("LATIN9",)], used)
         finally:
             with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
                 admin.execute(

@@ -1,8 +1,11 @@
 import argparse
+import builtins
 import os
-import select
+import signal
 import sys
-import time
+import threading
+import types
+from typing import Optional
 
 PRODUCTION_NAMES = ("prod", "production", "live")
 ANSWER_TIMEOUT_SECONDS = 60
@@ -31,47 +34,43 @@ def check_prod_protection(args: argparse.Namespace) -> None:
     )
 
 
-def _read_line(fd: int, seconds: float) -> str:
-    """Read one line and leave the bytes after it in the input.
+def _can_limit_wait() -> bool:
+    """True if a timer can end the wait and no person or other program needs it."""
+    stdin = sys.stdin
+    if stdin is not sys.__stdin__ or stdin is None or stdin.isatty():
+        return False
+    return (
+        hasattr(signal, "setitimer")
+        and isinstance(builtins.input, types.BuiltinFunctionType)
+        and threading.current_thread() is threading.main_thread()
+        and signal.getitimer(signal.ITIMER_REAL)[0] == 0
+        and signal.getsignal(signal.SIGALRM) is not None
+    )
 
-    Raises EOFError if the input ends without data, and TimeoutError if the line is
-    not complete in time.
-    """
-    deadline = time.monotonic() + seconds
-    line = b""
-    while not line.endswith(b"\n"):
-        remaining = max(0.0, deadline - time.monotonic())
-        if not select.select([fd], [], [], remaining)[0]:
-            raise TimeoutError
-        char = os.read(fd, 1)
-        if not char:
-            if not line:
-                raise EOFError
-            break
-        line += char
-    return line.decode("utf-8", "replace")
+
+def _end_wait(signum: int, frame: Optional[types.FrameType]) -> None:
+    raise TimeoutError
 
 
 def _ask(prompt: str) -> str:
-    stdin = sys.stdin
-    if stdin is None or getattr(stdin, "closed", False):
+    if sys.stdin is None or getattr(sys.stdin, "closed", False):
         raise EOFError
-    try:
-        fd = -1 if stdin.isatty() else stdin.fileno()
-        if fd >= 0:
-            select.select([fd], [], [], 0)
-    except (AttributeError, OSError, ValueError):
-        fd = -1
-    if fd < 0:
+    if not _can_limit_wait():
         return input(prompt)
-    print(prompt, end="", flush=True)
-    return _read_line(fd, ANSWER_TIMEOUT_SECONDS)
+    previous = signal.signal(signal.SIGALRM, _end_wait)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, ANSWER_TIMEOUT_SECONDS)
+        return input(prompt)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def confirm_or_abort(prompt: str, assume_yes: bool) -> None:
     """Return if the user types yes; exit with status 1 for any other answer.
 
-    Without a terminal the answer must arrive within ANSWER_TIMEOUT_SECONDS.
+    Without a terminal the answer must arrive within ANSWER_TIMEOUT_SECONDS. There is no
+    limit on Windows, outside the main thread, or if the program has a timer of its own.
     """
     if assume_yes:
         return
@@ -83,6 +82,8 @@ def confirm_or_abort(prompt: str, assume_yes: bool) -> None:
             "proceed without prompting."
         )
         sys.exit(1)
+    except UnicodeDecodeError:
+        response = ""
     except (EOFError, KeyboardInterrupt):
         print(
             "\nNo interactive confirmation available; pass --yes to proceed without "

@@ -1,4 +1,5 @@
 import os
+from urllib.parse import urlsplit
 
 from _harness import run
 
@@ -49,6 +50,63 @@ def check(p, expect):
         expect(f"{label}: create works", r.returncode == 0 and len(created) == 1, r)
         for name in created:
             os.remove(p.path("migrations", name))
+        os.remove(path)
+
+    with open(path, "wb") as f:
+        f.write(b"# caf\xe9\nMG_ENV=app\n")
+    p.write("mg.yaml", "database:\n  conninfo: ${TARGET}\n")
+    r = p.mg("apply", env={"MG_DATABASE_URL": None, "TARGET": p.url})
+    expect(
+        "a database that the caller names through a variable of mg.yaml is enough",
+        r.returncode == 0 and f"Cannot read {path}" in r.stdout and "MG_ENV" in r.stdout and p.relation("a") == "a",
+        r,
+    )
+    p.mg("down")
+    r = p.mg("apply", env={"MG_DATABASE_URL": None})
+    expect("without that variable the command stops", r.returncode == 1 and p.relation("a") is None, r)
+    parts = urlsplit(p.url)
+    p.write(
+        "mg.yaml",
+        f"database:\n  host: {parts.hostname}\n  port: {parts.port}\n  user: {parts.username}\n"
+        f"  password: {parts.password}\n  dbname: ${{TARGET}}\n",
+    )
+    half = {"MG_DATABASE_URL": None, "MG_DB_NAME": p.db_name}
+    r = p.mg("apply", env=half)
+    expect(
+        "a name without the host of its server is not enough",
+        r.returncode == 1 and "Make the file readable" in r.stdout and p.relation("a") is None,
+        r,
+    )
+    with open(p.path("mg.yaml"), encoding="utf-8") as f:
+        fixed = f.read().replace("${TARGET}", "postgres")
+    p.write("mg.yaml", fixed)
+    r = p.mg("apply", env={**half, "MG_DB_HOST": parts.hostname})
+    expect("a name and a host are enough", r.returncode == 0 and p.relation("a") == "a", r)
+    p.mg("down", env={**half, "MG_DB_HOST": parts.hostname})
+    p.write("mg.yaml", "hooks:\n  pre_apply: touch hook-ran\nenvs:\n  app:\n    history_schema: app_history\n")
+    r = p.mg("apply")
+    expect(
+        "a file that may select a profile with its own history stops the command",
+        r.returncode == 1
+        and "MG_ENV" in r.stdout
+        and p.relation("a") is None
+        and not os.path.exists(p.path("hook-ran")),
+        r,
+    )
+    r = p.mg("apply", env={"MG_ENV": "app"})
+    expect("a profile named by the caller is used", r.returncode == 0 and p.relation("app_history._migrations"), r)
+    p.mg("down", env={"MG_ENV": "app"})
+    os.remove(p.path("mg.yaml"))
+    os.remove(path)
+
+    if os.geteuid() != 0:
+        os.makedirs(p.path("closed"))
+        p.write("closed/env", "X=1\n")
+        os.symlink(p.path("closed", "env"), path)
+        os.chmod(p.path("closed"), 0)
+        r = p.mg("status", env={"MG_DATABASE_URL": None})
+        expect("a link to a file in a closed directory is reported", r.returncode == 1 and path in r.stdout, r)
+        os.chmod(p.path("closed"), 0o700)
         os.remove(path)
 
     p.write(".env", f"MG_DATABASE_URL={p.url}\n")

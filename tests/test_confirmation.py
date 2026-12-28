@@ -1,5 +1,6 @@
 import os
 import pty
+import signal
 import sys
 import threading
 import time
@@ -12,6 +13,7 @@ from migretti import safety
 def _stdin(monkeypatch, fd):
     stream = os.fdopen(fd, "r")
     monkeypatch.setattr(sys, "stdin", stream)
+    monkeypatch.setattr(sys, "__stdin__", stream)
     return stream
 
 
@@ -71,7 +73,64 @@ def test_two_questions_read_two_lines(pipe):
     os.write(pipe, b"yes\nyes\nrest")
     safety.confirm_or_abort("One?", assume_yes=False)
     safety.confirm_or_abort("Two?", assume_yes=False)
-    assert os.read(sys.stdin.fileno(), 10) == b"rest"
+    os.close(pipe)
+    assert sys.stdin.read() == "rest"
+
+
+def test_text_that_was_read_ahead_is_used(pipe):
+    os.write(pipe, b"prod\nyes\n")
+    assert input() == "prod"
+    safety.confirm_or_abort("Go?", assume_yes=False)
+
+
+def test_a_replaced_input_function_is_called(pipe, monkeypatch):
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "yes")
+    safety.confirm_or_abort("Go?", assume_yes=False)
+    assert prompts == ["Go? (yes/no): "]
+
+
+def test_the_timer_and_handler_are_put_back(pipe):
+    def handler(signum, frame):
+        pass
+
+    previous = signal.signal(signal.SIGALRM, handler)
+    try:
+        os.write(pipe, b"yes\n")
+        safety.confirm_or_abort("Go?", assume_yes=False)
+        assert signal.getsignal(signal.SIGALRM) is handler
+        assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_a_timer_of_the_program_is_not_replaced(pipe):
+    fired = []
+    previous = signal.signal(signal.SIGALRM, lambda *_: fired.append(1))
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.2)
+        threading.Timer(0.6, os.write, (pipe, b"yes\n")).start()
+        safety.confirm_or_abort("Go?", assume_yes=False)
+        assert fired == [1]
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_another_thread_can_ask(pipe):
+    os.write(pipe, b"yes\n")
+    errors = []
+
+    def ask():
+        try:
+            safety.confirm_or_abort("Go?", assume_yes=False)
+        except BaseException as e:
+            errors.append(e)
+
+    thread = threading.Thread(target=ask)
+    thread.start()
+    thread.join(10)
+    assert not thread.is_alive() and errors == []
 
 
 def test_a_missing_stdin_is_a_refusal(monkeypatch, capsys):

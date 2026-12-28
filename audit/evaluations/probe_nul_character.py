@@ -63,5 +63,9 @@ def check(p, expect):
     r = p.mg("seed")
     expect("a seed is refused", r.returncode == 1 and not p.relation("s"), r)
 
+    p.write("migrations/0009_end.sql", "-- migrate: up\nCREATE TABLE at_end (id int);\n\x00\x00\n")
+    r = p.mg("apply", "--allow-out-of-order")
+    expect("a NUL character after the last statement does no harm", p.relation("at_end") == "at_end", r)
+
 
 run("SQL after a NUL character is never dropped in silence", check)

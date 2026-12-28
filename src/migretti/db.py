@@ -1,6 +1,5 @@
 """Connections and the advisory lock."""
 
-import os
 import re
 import time
 from contextlib import contextmanager
@@ -74,8 +73,6 @@ def get_connection(env: Optional[str] = None) -> psycopg.Connection[Any]:
 
     params.setdefault("connect_timeout", CONNECT_TIMEOUT_SECONDS)
     params.setdefault("application_name", "migretti")
-    if not os.getenv("PGCLIENTENCODING"):
-        params.setdefault("client_encoding", "UTF8")
     params.pop("autocommit", None)
 
     try:
@@ -84,6 +81,8 @@ def get_connection(env: Optional[str] = None) -> psycopg.Connection[Any]:
         reason = _CONNINFO_HINT if _has_unescaped_password(conninfo) else e
         raise RuntimeError(f"Database connection failed: {reason}") from None
     conn.add_notice_handler(_log_notice)
+    if conn.info.parameter_status("client_encoding") == "SQL_ASCII":
+        conn.execute("SET client_encoding TO 'UTF8'")
     return conn
 
 
