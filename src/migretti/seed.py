@@ -1,75 +1,61 @@
-import os
-import glob
-import re
-import sys
 import argparse
+import glob
+import os
+import sys
 from typing import List, Optional
-from migretti.db import get_connection
-from migretti.logging_setup import get_logger
+
+from migretti.core import locked_connection
+from migretti.files import one_line, read_file, slugify
 from migretti.io_utils import atomic_write
+from migretti.logging_setup import get_logger
+from migretti.runner import run_seed
 from migretti.safety import check_prod_protection
+from migretti.sql_split import transactional_script
 
 logger = get_logger()
 
+SEEDS_DIR = "seeds"
+
 
 def get_seed_files() -> List[str]:
-    if not os.path.exists("seeds"):
-        return []
-    return sorted(glob.glob(os.path.join("seeds", "*.sql")))
+    return sorted(glob.glob(os.path.join(SEEDS_DIR, "*.sql")))
 
 
 def run_seeds(env: Optional[str] = None) -> None:
+    """Run every seed file, each in its own transaction, under the advisory lock."""
     seeds = get_seed_files()
     if not seeds:
-        logger.info("No seed files found in seeds/")
+        logger.info(f"No seed files found in {SEEDS_DIR}/")
         return
 
-    conn = get_connection(env=env)
+    scripts = [(s, transactional_script(read_file(s), f"Seed {s}")) for s in seeds]
+    with locked_connection(env) as conn:
+        for seed_file, script in scripts:
+            logger.info(f"Running seed: {seed_file}")
+            try:
+                run_seed(conn, script)
+            except Exception as e:
+                logger.error(f"Failed to run seed {seed_file}: {e}")
+                raise
+            logger.info(f"Completed seed: {seed_file}")
+
+
+def create_seed(name: str) -> None:
+    filepath = os.path.join(SEEDS_DIR, f"{slugify(name)}.sql")
     try:
-        with conn.cursor() as cur:
-            for seed_file in seeds:
-                logger.info(f"Running seed: {seed_file}")
-                try:
-                    with open(seed_file, "r", encoding="utf-8") as f:
-                        sql = f.read()
-
-                    # Transaction per file
-                    with conn.transaction():
-                        cur.execute(sql)
-
-                    logger.info(f"Completed seed: {seed_file}")
-                except Exception as e:
-                    logger.error(f"Failed to run seed {seed_file}: {e}")
-                    raise e
-    finally:
-        conn.close()
+        os.makedirs(SEEDS_DIR, exist_ok=True)
+        with atomic_write(filepath, exclusive=True) as f:
+            f.write(f"-- Seed: {one_line(name)}\n\nINSERT INTO ...\n")
+    except OSError as e:
+        logger.error(f"Failed to create seed file: {e}")
+        sys.exit(1)
+    print(f"Created {filepath}")
 
 
 def cmd_seed(args: argparse.Namespace) -> None:
-    """Run data seeding scripts."""
-    # Subcommand handling: seed run (default) or seed create
+    """Run the seed files, or create one."""
     if getattr(args, "seed_command", None) == "create":
-        name = args.name
-        # Sanitize: seeds always land inside seeds/, whatever the input.
-        slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
-        if not slug:
-            logger.error(f"Seed name {name!r} produces an empty filename.")
-            sys.exit(1)
-        filename = f"{slug}.sql"
-        if not os.path.exists("seeds"):
-            os.makedirs("seeds")
-            logger.info("Created seeds/ directory")
-
-        filepath = os.path.join("seeds", filename)
-        try:
-            with atomic_write(filepath, exclusive=True) as f:
-                f.write(f"-- Seed: {name}\n\nINSERT INTO ...\n")
-            print(f"Created {filepath}")
-        except Exception as e:
-            logger.error(f"Failed to create seed file: {e}")
-            sys.exit(1)
-    else:
-        # Run seeds — this executes SQL against the target, so it gets the
-        # same production gate as apply/rollback.
-        check_prod_protection(args)
-        run_seeds(env=getattr(args, "env", None))
+        create_seed(args.name)
+        return
+    check_prod_protection(args)
+    run_seeds(env=getattr(args, "env", None))

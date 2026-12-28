@@ -1,22 +1,24 @@
 import argparse
 import sys
-import os
-import re
-from migretti.ulid import ULID
+from collections import Counter
 from typing import Any
-from migretti.config import CONFIG_FILENAME
+
+import psycopg
+
+from migretti import __version__
+from migretti.config import load_env_file
 from migretti.core import (
     apply_migrations,
-    rollback_migrations,
     fix_migration,
-    get_migration_status,
     get_head,
+    get_migration_status,
+    rollback_migrations,
     verify_checksums,
 )
-from migretti.logging_setup import setup_logging, get_logger
-from migretti.io_utils import atomic_write
+from migretti.logging_setup import get_logger, setup_logging
 from migretti.prompt_cmd import cmd_prompt
 from migretti.safety import check_prod_protection, confirm_or_abort
+from migretti.scaffold import cmd_create, cmd_init
 from migretti.seed import cmd_seed
 from migretti.squash import cmd_squash
 
@@ -27,89 +29,10 @@ def positive_int(value: str) -> int:
     try:
         ivalue = int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"'{value}' is not an integer")
+        raise argparse.ArgumentTypeError(f"'{value}' is not an integer") from None
     if ivalue < 1:
         raise argparse.ArgumentTypeError("steps must be a positive integer (>= 1)")
     return ivalue
-
-
-def cmd_init(args: argparse.Namespace) -> None:
-    """Initialize a new migration project."""
-    if os.path.exists(CONFIG_FILENAME):
-        logger.error(f"{CONFIG_FILENAME} already exists.")
-        return
-
-    # Create mg.yaml
-    default_config = """database:
-  host: localhost
-  port: 5432
-  user: postgres
-  password: password
-  dbname: my_database
-
-envs:
-  dev:
-    database:
-      host: localhost
-      port: 5432
-      user: postgres
-      password: password
-      dbname: my_app_dev
-  prod:
-    database:
-      host: db.prod.example.com
-      port: 5432
-      user: dbuser
-      password: securepassword
-      dbname: my_app_prod
-"""
-    try:
-        with atomic_write(CONFIG_FILENAME, exclusive=True) as f:
-            f.write(default_config)
-        print(f"Created {CONFIG_FILENAME}")
-    except FileExistsError:
-        logger.error(f"{CONFIG_FILENAME} already exists.")
-    except Exception as e:
-        logger.error(f"Failed to create config: {e}")
-
-    # Create migrations directory
-    if not os.path.exists("migrations"):
-        os.makedirs("migrations")
-        print("Created migrations/ directory")
-    else:
-        print("migrations/ directory already exists")
-
-
-def cmd_create(args: argparse.Namespace) -> None:
-    """Create a new migration script."""
-    name = args.name
-    # Sanitize name
-    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
-
-    migration_id = str(ULID())
-    filename = f"{migration_id}_{slug}.sql"
-    filepath = os.path.join("migrations", filename)
-
-    if not os.path.exists("migrations"):
-        logger.error("migrations directory not found. Run 'mg init' first.")
-        sys.exit(1)
-
-    template = """-- migration: {name}
--- id: {id}
-
--- migrate: up
-
-
--- migrate: down
-
-"""
-    try:
-        with atomic_write(filepath, exclusive=True) as f:
-            f.write(template.format(name=name, id=migration_id))
-        print(f"Created {filepath}")
-    except Exception as e:
-        logger.error(f"Failed to create migration file: {e}")
-        sys.exit(1)
 
 
 def cmd_apply(args: argparse.Namespace) -> None:
@@ -163,30 +86,35 @@ def cmd_down(args: argparse.Namespace) -> None:
 def cmd_fix(args: argparse.Namespace) -> None:
     """Repair the recorded state of a migration after a partial failure."""
     check_prod_protection(args)
-    fix_migration(args.id, mark_applied=args.applied, env=args.env)
+    fix_migration(
+        args.id,
+        mark_applied=args.applied,
+        env=args.env,
+    )
 
 
 def cmd_status(args: argparse.Namespace) -> None:
     """Show migration status."""
     try:
-        status_list = get_migration_status(env=args.env)
-        applied = sum(1 for s in status_list if s["status"] == "applied")
-        pending = sum(1 for s in status_list if s["status"] == "pending")
-        failed = sum(1 for s in status_list if s["status"] == "failed")
-        print(f"Total migrations: {len(status_list)}")
-        print(f"Applied: {applied}")
-        print(f"Pending: {pending}")
-        if failed:
-            print(f"Failed: {failed}")
+        status_list = get_migration_status(env=args.env, include_missing=True)
     except Exception as e:
         logger.error(f"Error getting status: {e}")
         sys.exit(1)
+    with_file = [s for s in status_list if s.get("file") != "missing"]
+    counts = Counter(s["status"] for s in with_file)
+    print(f"Total migrations: {len(with_file)}")
+    print(f"Applied: {counts.pop('applied', 0)}")
+    print(f"Pending: {counts.pop('pending', 0)}")
+    for status, count in sorted(counts.items()):
+        print(f"{status.replace('_', ' ').capitalize()}: {count}")
+    if len(with_file) < len(status_list):
+        print(f"In the history without a file: {len(status_list) - len(with_file)}")
 
 
 def cmd_list(args: argparse.Namespace) -> None:
     """List all migrations."""
     try:
-        status_list = get_migration_status(env=args.env)
+        status_list = get_migration_status(env=args.env, include_missing=True)
         if not status_list:
             print("No migrations found.")
             return
@@ -194,7 +122,8 @@ def cmd_list(args: argparse.Namespace) -> None:
         print(f"{'ID':<26} | {'Status':<10} | {'Name'}")
         print("-" * 60)
         for item in status_list:
-            print(f"{item['id']:<26} | {item['status']:<10} | {item['name']}")
+            note = " (file missing)" if item.get("file") == "missing" else ""
+            print(f"{item['id']:<26} | {item['status']:<10} | {item['name']}{note}")
     except Exception as e:
         logger.error(f"Error listing migrations: {e}")
         sys.exit(1)
@@ -229,13 +158,10 @@ def cmd_verify(args: argparse.Namespace) -> None:
 
 
 def _add_shared_options(parser: argparse.ArgumentParser, for_subcommand: bool) -> None:
-    """
-    Register --env/--json-log/--verbose.
+    """Register --env, --json-log and --verbose.
 
-    They live on the root parser (so `mg --env prod apply` works) and on every
-    subparser (so the documented `mg apply --env prod` works too). Subparser
-    copies default to SUPPRESS so an absent flag never overwrites a value
-    parsed by the root parser.
+    The root parser and every subcommand have them. The subcommand copies default to
+    SUPPRESS because argparse would otherwise overwrite the value of the root parser.
     """
     default: Any = argparse.SUPPRESS if for_subcommand else None
     flag_default: Any = argparse.SUPPRESS if for_subcommand else False
@@ -259,6 +185,9 @@ def _add_shared_options(parser: argparse.ArgumentParser, for_subcommand: bool) -
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="migretti - Database Migration Tool")
+    parser.add_argument(
+        "--version", action="version", version=f"migretti {__version__}"
+    )
     _add_shared_options(parser, for_subcommand=False)
 
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
@@ -268,16 +197,13 @@ def build_parser() -> argparse.ArgumentParser:
         _add_shared_options(sub, for_subcommand=True)
         return sub
 
-    # init
     parser_init = add_command("init", "Initialize a new migration project")
     parser_init.set_defaults(func=cmd_init)
 
-    # create
     parser_create = add_command("create", "Create a new migration script")
     parser_create.add_argument("name", help="Name of the migration")
     parser_create.set_defaults(func=cmd_create)
 
-    # apply
     parser_apply = add_command("apply", "Apply all pending migrations")
     parser_apply.add_argument(
         "--dry-run",
@@ -294,7 +220,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser_apply.set_defaults(func=cmd_apply)
 
-    # rollback
     parser_rollback = add_command("rollback", "Rollback migrations")
     parser_rollback.add_argument(
         "steps",
@@ -318,15 +243,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser_rollback.set_defaults(func=cmd_rollback)
 
-    # status
     parser_status = add_command("status", "Show migration status")
     parser_status.set_defaults(func=cmd_status)
 
-    # list
     parser_list = add_command("list", "List all migrations")
     parser_list.set_defaults(func=cmd_list)
 
-    # up
     parser_up = add_command("up", "Apply the next pending migration")
     parser_up.add_argument(
         "--dry-run",
@@ -343,7 +265,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser_up.set_defaults(func=cmd_up)
 
-    # down
     parser_down = add_command("down", "Rollback the last applied migration")
     parser_down.add_argument(
         "--dry-run",
@@ -360,7 +281,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser_down.set_defaults(func=cmd_down)
 
-    # fix
     parser_fix = add_command(
         "fix", "Repair the recorded state of a migration after a partial failure"
     )
@@ -381,38 +301,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser_fix.set_defaults(func=cmd_fix)
 
-    # head
     parser_head = add_command("head", "Show current schema version")
     parser_head.set_defaults(func=cmd_head)
 
-    # verify
     parser_verify = add_command("verify", "Verify applied migration checksums")
     parser_verify.set_defaults(func=cmd_verify)
 
-    # prompt
     parser_prompt = add_command("prompt", "Show instructions for AI agents")
     parser_prompt.set_defaults(func=cmd_prompt)
 
-    # seed
     parser_seed = add_command("seed", "Manage data seeding")
     parser_seed.add_argument(
         "--yes", "-y", action="store_true", help="Skip confirmation prompts"
     )
     seed_subparsers = parser_seed.add_subparsers(dest="seed_command")
 
-    # seed run (default)
     parser_seed.set_defaults(func=cmd_seed)
 
-    # seed create
     seed_create = seed_subparsers.add_parser("create", help="Create a new seed file")
     seed_create.add_argument("name", help="Name of the seed script")
     seed_create.set_defaults(func=cmd_seed)
 
-    # squash
     parser_squash = add_command("squash", "Squash pending migrations")
     parser_squash.add_argument("name", help="Name of the new squashed migration")
     parser_squash.add_argument(
         "--dry-run", action="store_true", help="Preview squash without making changes"
+    )
+    parser_squash.add_argument(
+        "--allow-missing-down",
+        action="store_true",
+        help="Squash migrations that have no down SQL",
     )
     parser_squash.set_defaults(func=cmd_squash)
 
@@ -423,7 +341,6 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
-    # Setup logging globally
     setup_logging(
         json_format=getattr(args, "json_log", False),
         verbose=getattr(args, "verbose", False),
@@ -431,13 +348,12 @@ def main() -> None:
 
     if hasattr(args, "func"):
         try:
+            load_env_file()
             args.func(args)
         except KeyboardInterrupt:
-            print("Interrupted.")
+            logger.error("Interrupted.")
             sys.exit(130)
-        except (RuntimeError, ValueError) as e:
-            # Expected operational failures: show the message, keep the
-            # traceback for --verbose.
+        except (RuntimeError, ValueError, OSError, psycopg.Error) as e:
             logger.error(str(e))
             logger.debug("Details:", exc_info=True)
             sys.exit(1)

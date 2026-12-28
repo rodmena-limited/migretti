@@ -213,7 +213,7 @@ def test_prod_protection(test_db, temp_project, monkeypatch):
     try:
         main_mod.cmd_apply(Args())
     except SystemExit as e:
-        assert e.code == 0
+        assert e.code == 1
 
     monkeypatch.setattr("builtins.input", lambda _: "yes")
     main_mod.cmd_apply(Args())

@@ -7,7 +7,7 @@ def test_cmd_status_no_args(capsys, monkeypatch):
         env = None
 
     # Mock get_migration_status to avoid DB call
-    monkeypatch.setattr("migretti.__main__.get_migration_status", lambda env=None: [])
+    monkeypatch.setattr("migretti.__main__.get_migration_status", lambda env=None, include_missing=False: [])
 
     cmd_status(Args())
     captured = capsys.readouterr()
@@ -18,7 +18,7 @@ def test_cmd_list_no_args(capsys, monkeypatch):
     class Args:
         env = None
 
-    monkeypatch.setattr("migretti.__main__.get_migration_status", lambda env=None: [])
+    monkeypatch.setattr("migretti.__main__.get_migration_status", lambda env=None, include_missing=False: [])
 
     cmd_list(Args())
     captured = capsys.readouterr()

@@ -1,151 +1,124 @@
+"""Connections and the advisory lock."""
+
+import re
+import time
+from contextlib import contextmanager
+from typing import Any, Dict, Generator, Optional
+
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
-from contextlib import contextmanager
-from typing import Optional, Generator, Any, Dict
+from psycopg.pq import TransactionStatus
+
 from migretti.config import load_config
+from migretti.history import ensure_schema, tracking_tables_exist
 from migretti.logging_setup import get_logger
+
+__all__ = [
+    "DEFAULT_LOCK_ID",
+    "advisory_lock",
+    "ensure_schema",
+    "get_connection",
+    "get_lock_id",
+    "tracking_tables_exist",
+]
 
 logger = get_logger()
 
 DEFAULT_LOCK_ID = 894321
 CONNECT_TIMEOUT_SECONDS = 10
+LOCK_POLL_SECONDS = 0.25
+LOCK_REMINDER_SECONDS = 60
+
+_CONNINFO_HINT = (
+    "the connection string cannot be used as it is. Percent-encode special characters "
+    "such as @ : / ? # in the user name and password of a URL, and quote values with "
+    "spaces in a key=value string."
+)
+
+
+def _log_notice(diagnostic: psycopg.errors.Diagnostic) -> None:
+    severity = diagnostic.severity_nonlocalized or diagnostic.severity or "NOTICE"
+    message = f"PostgreSQL {severity}: {diagnostic.message_primary}"
+    if severity == "WARNING":
+        logger.warning(message)
+    else:
+        logger.debug(message)
+
+
+def _has_unescaped_password(conninfo: str) -> bool:
+    _, scheme, rest = conninfo.partition("://")
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    return bool(scheme) and (
+        rest.count("@") > 1 or ("@" in rest and "@" not in authority)
+    )
 
 
 def get_connection(env: Optional[str] = None) -> psycopg.Connection[Any]:
-    """
-    Open a connection in autocommit mode.
-
-    Transactionality is managed explicitly by the callers (one transaction per
-    migration) so that every migration is durable the moment it is reported as
-    applied. Autocommit also guarantees that advisory locks and bookkeeping
-    reads never open implicit transactions that would silently defer commits.
-    """
-    config = load_config(env=env)
-    db_config = config.get("database", {})
-
+    """Open an autocommit connection. Raises RuntimeError if that is not possible."""
+    db_config = load_config(env=env)["database"]
     if not db_config:
-        raise RuntimeError("No database configuration found.")
+        raise RuntimeError(
+            "No database configuration found. Set MG_DATABASE_URL or add a 'database' "
+            "section to mg.yaml."
+        )
 
-    try:
-        if "conninfo" in db_config:
-            params: Dict[str, Any] = dict(conninfo_to_dict(db_config["conninfo"]))
-        else:
-            params = dict(db_config)
-    except psycopg.Error as e:
-        raise RuntimeError(f"Invalid database configuration: {e}")
+    conninfo = str(db_config.get("conninfo", ""))
+    if conninfo:
+        try:
+            params: Dict[str, Any] = dict(conninfo_to_dict(conninfo))
+        except psycopg.Error:
+            raise RuntimeError(f"Invalid database configuration: {_CONNINFO_HINT}") from None
+    else:
+        params = dict(db_config)
 
     params.setdefault("connect_timeout", CONNECT_TIMEOUT_SECONDS)
     params.setdefault("application_name", "migretti")
     params.pop("autocommit", None)
 
     try:
-        return psycopg.connect(**params, autocommit=True)
+        conn = psycopg.connect(**params, autocommit=True, prepare_threshold=None)
     except (psycopg.Error, TypeError) as e:
-        raise RuntimeError(f"Database connection failed: {e}")
+        reason = _CONNINFO_HINT if _has_unescaped_password(conninfo) else e
+        raise RuntimeError(f"Database connection failed: {reason}") from None
+    conn.add_notice_handler(_log_notice)
+    return conn
 
 
 def get_lock_id(env: Optional[str] = None) -> int:
-    config = load_config(env=env)
-    val = config.get("lock_id", DEFAULT_LOCK_ID)
-    # bool is an int subclass; `lock_id: true` must not become lock id 1.
-    if isinstance(val, bool) or not isinstance(val, int):
-        logger.warning(
-            f"Invalid lock_id {val!r} in configuration; using default {DEFAULT_LOCK_ID}."
-        )
-        return DEFAULT_LOCK_ID
-    return val
+    lock_id: int = load_config(env=env).get("lock_id", DEFAULT_LOCK_ID)
+    return lock_id
+
+
+def _try_lock(conn: psycopg.Connection[Any], lock_id: int) -> bool:
+    row = conn.execute("SELECT pg_try_advisory_lock(%s)", (lock_id,)).fetchone()
+    return bool(row and row[0])
 
 
 @contextmanager
 def advisory_lock(
     conn: psycopg.Connection[Any], lock_id: int = DEFAULT_LOCK_ID
 ) -> Generator[None, None, None]:
-    """
-    Acquire a session-level advisory lock on an autocommit connection.
+    """Hold a session-level advisory lock on an autocommit connection.
 
-    The caller commits its own work (each migration runs in its own explicit
-    transaction), so nothing is pending when the lock is released. The unlock
-    is guarded: any leftover transaction state is rolled back first, and an
-    unlock failure is logged instead of masking the original error — the lock
-    dies with the connection anyway.
+    The wait polls pg_try_advisory_lock and has no open transaction between polls.
     """
-    acquired = False
+    waited = 0.0
+    while not _try_lock(conn, lock_id):
+        if waited % LOCK_REMINDER_SECONDS == 0:
+            logger.info(
+                "Another migretti process holds the migration lock; waiting..."
+            )
+        time.sleep(LOCK_POLL_SECONDS)
+        waited += LOCK_POLL_SECONDS
     try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_id,))
-            row = cur.fetchone()
-            acquired = bool(row and row[0])
-            if not acquired:
-                logger.info(
-                    "Another migretti process holds the migration lock; waiting..."
-                )
-                cur.execute("SELECT pg_advisory_lock(%s)", (lock_id,))
-                acquired = True
         yield
     finally:
-        if acquired:
-            try:
-                if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
-                    conn.rollback()
-                with conn.cursor() as cur:
-                    cur.execute("SELECT pg_advisory_unlock(%s)", (lock_id,))
-            except Exception:
-                logger.warning(
-                    f"Could not release advisory lock {lock_id}; it will be released "
-                    "when the connection closes.",
-                    exc_info=True,
-                )
-
-
-def tracking_tables_exist(conn: psycopg.Connection[Any]) -> bool:
-    """True if the _migrations tracking table exists (respects search_path)."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('_migrations') IS NOT NULL")
-        row = cur.fetchone()
-        return bool(row and row[0])
-
-
-def ensure_schema(conn: psycopg.Connection[Any]) -> None:
-    """
-    Ensure _migrations and _migrations_log tables exist.
-
-    This performs DDL, so it is only called from write paths (apply, rollback,
-    fix, squash) while the advisory lock is held; read-only commands use
-    tracking_tables_exist() instead.
-    """
-    with conn.transaction():
-        with conn.cursor() as cur:
-            # _migrations table
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS _migrations (
-                    id VARCHAR(26) PRIMARY KEY,
-                    name VARCHAR(255) NOT NULL,
-                    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    checksum VARCHAR(64),
-                    status VARCHAR(20) DEFAULT 'applied' -- 'applied', 'failed'
-                );
-            """)
-
-            # Add status column if it doesn't exist (migration for migretti itself!)
-            cur.execute("""
-                DO $$
-                BEGIN
-                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='_migrations' AND column_name='status') THEN
-                        ALTER TABLE _migrations ADD COLUMN status VARCHAR(20) DEFAULT 'applied';
-                    END IF;
-                END
-                $$;
-            """)
-
-            # _migrations_log table
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS _migrations_log (
-                    id BIGSERIAL PRIMARY KEY,
-                    migration_id VARCHAR(26) NOT NULL,
-                    name VARCHAR(255) NOT NULL,
-                    action VARCHAR(10) NOT NULL, -- 'UP', 'DOWN', 'FIX'
-                    performed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    performed_by VARCHAR(255),
-                    checksum VARCHAR(64)
-                );
-            """)
+        try:
+            if conn.info.transaction_status != TransactionStatus.IDLE:
+                conn.rollback()
+            conn.execute("SELECT pg_advisory_unlock(%s)", (lock_id,))
+        except psycopg.Error as e:
+            logger.warning(
+                f"Could not release advisory lock {lock_id}: {e}. PostgreSQL releases "
+                "it when the connection closes."
+            )

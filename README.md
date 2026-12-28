@@ -1,6 +1,6 @@
 # MIGRETTI
 
-Migretti is a database migration tool designed for Python applications utilizing PostgreSQL. It provides a strict, SQL-first approach to schema management, ensuring atomicity, consistency, and traceability of database changes.
+Migretti applies schema migrations to PostgreSQL databases. You write each migration as a SQL file with an `up` and a `down` part. Migretti runs the files in order and records in the database which ones have been applied.
 
 ## 1. INSTALLATION
 
@@ -10,7 +10,9 @@ To install Migretti, use pip:
 pip install migretti
 ```
 
-Dependencies include `psycopg` (which requires the PostgreSQL client library `libpq` at runtime), `pyyaml`, `python-dotenv`, and `sqlparse`. ULID generation is built in.
+Migretti needs Python 3.8 or later and depends on `psycopg` 3.2 or later, `pyyaml` and `python-dotenv`. It installs plain `psycopg` without extras, which loads the PostgreSQL client library `libpq` from your system. On Debian and Ubuntu that is the package `libpq5`.
+
+If you upgrade from an earlier release, read [Upgrading to 0.11](#7-upgrading-to-011) first.
 
 ## 2. GETTING STARTED
 
@@ -50,14 +52,24 @@ hooks:
   post_apply: echo "Migration complete."
 ```
 
-**Environment Variables:**
-- `MG_DATABASE_URL`: Overrides connection settings (e.g., `postgresql://user:pass@host/db`). It wins over `--env`; a warning is logged when it overrides an explicitly requested profile.
-- `MG_ENV`: Selects the active environment profile (default: `default`).
-- `MG_LOCK_ID`: Overrides the advisory lock ID.
+**Environment variables:**
 
-An environment name passed via `--env` or `MG_ENV` that is not defined under `envs:` is an error — a typo never falls back to another database.
+| Variable | Effect |
+|---|---|
+| `MG_DATABASE_URL` | Replaces the whole `database` section, for example `postgresql://user:pass@host/db`. It wins over `--env`, and Migretti logs a warning when it overrides a profile you asked for. |
+| `MG_DB_HOST`, `MG_DB_PORT`, `MG_DB_USER`, `MG_DB_PASSWORD`, `MG_DB_NAME` | Replace single connection settings. |
+| `MG_ENV` | Selects the environment profile. |
+| `MG_LOCK_ID` | Replaces `lock_id`, the number of the advisory lock. |
 
-Environment variable interpolation is supported within `mg.yaml` using the `${VAR}` form only. Referencing an unset variable is an error. A bare `$` (for example inside a password) is left untouched, and `$${VAR}` produces a literal `${VAR}`.
+With `MG_DATABASE_URL` set you do not need an `mg.yaml` at all. Percent-encode special characters such as `@`, `/`, `#` or `?` in the password of a URL.
+
+Migretti also reads `.env` files, from the current directory up to the root of the Git repository. Variables that are already set win, then the nearest file. When Migretti runs inside `site-packages` or `dist-packages`, the search ends there.
+
+If `--env` or `MG_ENV` names a profile that is missing under `envs:`, Migretti stops with an error.
+
+In `mg.yaml`, `${VAR}` inserts the value of an environment variable exactly as it is, including characters that have a meaning in YAML. Migretti stops if a variable of the selected profile is not set. A bare `$` stays as it is, and `$${VAR}` gives the literal text `${VAR}`.
+
+`lock_id` must be an integer that fits into 64 bits, and all runners of one database must use the same number.
 
 Global flags (`--env`, `--json-log`, `--verbose`) may be placed before or after the subcommand: `mg --env prod apply` and `mg apply --env prod` are equivalent.
 
@@ -98,7 +110,13 @@ To apply only the next pending migration:
 mg up
 ```
 
-Each migration runs in its own transaction and is committed — durable and visible to other sessions — before "Applied" is logged and before the next migration starts.
+Each migration runs in its own transaction, together with its row in the history. Migretti commits it before it logs "Applied" and starts the next one.
+
+Because Migretti controls that transaction, it refuses a migration that contains `COMMIT`, `ROLLBACK`, `SAVEPOINT` or a similar command. One `BEGIN` and one `COMMIT` around the whole section are accepted.
+
+After each migration Migretti resets the role and all settings of the session. A `SET search_path` or `SET ROLE` in one file has no effect on the next file. Roles and settings from the connection string stay in force.
+
+The file may contain only the marker lines `-- migrate: up`, `-- migrate: down` and `-- migrate: no-transaction`. If a marker is misspelled or appears twice, or if SQL stands before the first marker, `mg apply` refuses the file before it changes anything.
 
 If a pending migration sorts before an already-applied one (typically after merging a branch), `mg apply` stops and lists it. Review the ordering, then re-run with `--allow-out-of-order` to apply anyway.
 
@@ -116,9 +134,11 @@ Rollback multiple steps:
 mg rollback 3
 ```
 
-The step count must be a positive integer. Rolling back more than one migration asks for confirmation unless `--yes` is passed, and the exact set of migrations about to be rolled back is printed first.
+The step count must be a positive integer. If you roll back more than one migration, Migretti asks for confirmation unless you pass `--yes`. It lists the migrations before it starts.
 
-Rolling back a migration whose `down` section is empty is refused, because it would delete the migration's history while leaving its schema changes in place. Pass `--allow-missing-down` to do it anyway.
+If a `down` section has no SQL, Migretti refuses the rollback, because it would delete the history of the migration and leave its schema changes in place. Pass `--allow-missing-down` to do it anyway.
+
+A rollback runs the `down` SQL that is in the file now. If the file has changed since it was applied, Migretti logs a warning.
 
 ### 4.4. Status and Verification
 
@@ -129,11 +149,15 @@ mg status
 mg list
 ```
 
-Verify that applied migrations on disk match the database checksums:
+Migrations that are in the history but have no file are listed as well.
+
+Check that the files of applied migrations have not changed:
 
 ```bash
 mg verify
 ```
+
+The command exits with status 1 if a file has changed or is missing. If you changed a file on purpose, for example a comment, record its new checksum with `mg fix <id> --applied`.
 
 ## 5. ADVANCED FEATURES
 
@@ -147,26 +171,30 @@ Certain operations, such as `CREATE INDEX CONCURRENTLY`, cannot run inside a tra
 CREATE INDEX CONCURRENTLY idx_users ON users(name);
 ```
 
-If a non-transactional migration fails partway, Migretti records a "failed" status in the database and blocks further applies (dirty state). Resolve the database state by hand, then repair the record:
+PostgreSQL cannot undo such a migration as a whole. Migretti therefore records the status `running` before the first statement and `applied` after the last one. If a statement fails, the status is `failed`. If the process is killed, the status stays `running`. Rollbacks of these migrations use the status `rolling_back`.
+
+As long as a migration has one of these three statuses, `apply` and `rollback` stop and name it. Bring the database into a known state by hand, then correct the record:
 
 ```bash
-mg fix <id> --applied   # you completed the change manually — mark it applied
-mg fix <id> --remove    # you undid the partial change manually — make it pending again
+mg fix <id> --applied   # the change is now completely in place
+mg fix <id> --remove    # the change is completely undone, so it is pending again
 ```
 
-Both actions are recorded in `_migrations_log`.
+Both actions are recorded in `_migrations_log`. They also work on a migration that is already applied, and Migretti then logs a warning.
 
 ### 5.2. Dry Run
 
-Preview the SQL to be executed without modifying the database:
+Check the pending migrations without keeping their changes:
 
 ```bash
 mg apply --dry-run
 ```
 
-For transactional migrations, Migretti performs a "Smart Dry Run," executing the SQL inside a transaction that is immediately rolled back to ensure validity.
+Migretti runs all pending migrations in order in one transaction and rolls it back. A migration can therefore use what an earlier one created. Deferred constraints are checked too, and hooks do not run.
 
-Note that this is **not** a read-only operation: the SQL really executes before the rollback, so side effects that PostgreSQL does not roll back persist (sequences advance, for example), and DDL holds its usual locks while each statement runs. For that reason the production confirmation prompt applies to dry runs too.
+Non-transactional migrations are printed and skipped. A later migration that depends on a skipped one fails in the dry run, and the error message names the skipped migrations.
+
+**This is not a read-only operation.** The SQL really runs, and its locks are held until the last migration has been checked. Sequences keep the values they advanced to. For these reasons Migretti asks for confirmation in production here too.
 
 ### 5.3. Data Seeding
 
@@ -184,6 +212,8 @@ Run all seeds:
 mg seed
 ```
 
+Each seed file runs in its own transaction while Migretti holds the migration lock. The history does not record seeds. `mg seed` runs all of them again, and each file must cope with rows that already exist.
+
 ### 5.4. Hooks
 
 Define shell commands to run before or after operations in `mg.yaml`:
@@ -194,27 +224,49 @@ hooks:
   post_rollback: ./scripts/notify_team.sh
 ```
 
-Supported hooks: `pre_apply`, `post_apply`, `pre_rollback`, `post_rollback`.
+Supported hooks: `pre_apply`, `post_apply`, `pre_rollback`, `post_rollback`. Migretti stops if `mg.yaml` contains another name.
+
+A profile under `envs:` can have its own `hooks` section. Its hooks replace the ones with the same name at the top level.
+
+If a hook fails, the command stops. A `post_apply` hook runs only when at least one migration was applied. In the log Migretti shows the command as it is written in `mg.yaml`, with `${VAR}` in place of the value.
 
 ### 5.5. Migration Squashing
 
-Combine multiple pending migrations into a single file to maintain a clean history:
+Combine all pending migrations into one file:
 
 ```bash
 mg squash release_v1
 ```
 
+Migretti keeps the original files in `migrations/.squash_backup`. It refuses to squash non-transactional migrations. If a migration has no down SQL, pass `--allow-missing-down` to squash it anyway.
+
 ### 5.6. Production Safety
 
-When running against environments named `prod`, `production`, or `live`, Migretti requires interactive confirmation unless the `--yes` flag is provided. This covers `apply`, `up`, `rollback`, `down`, `fix`, `seed`, and dry runs (which execute SQL). In non-interactive sessions (CI), the prompt fails closed with a clear message — pass `--yes` to proceed.
+For environments named `prod`, `production` or `live`, Migretti asks for confirmation before `apply`, `up`, `rollback`, `down`, `fix`, `seed` and dry runs. Pass `--yes` to skip the question. Without a terminal, for example in CI, Migretti cannot ask and stops with an error unless `--yes` is present. If you answer "no", the exit status is 1.
 
 ### 5.7. Concurrency Control
 
-Migretti uses PostgreSQL advisory locks to ensure that only one migration process runs simultaneously, preventing race conditions in distributed deployment environments. All migration work is committed before the lock is released, so a waiting process always observes the completed state. If another process holds the lock, Migretti says so and waits.
+A PostgreSQL advisory lock allows one Migretti process at a time per database. A second process waits, logs that it is waiting, and then continues with the state that the first one left.
 
-Status commands (`status`, `list`, `head`, `verify`) are read-only: they never create or modify the tracking tables, so they work with read-only database credentials. Tracking tables are created on the first write operation (`apply`, `rollback`, `fix`, `squash`).
+The lock belongs to the database session. Connect directly to PostgreSQL or through a pooler in session mode. Transaction pooling, for example `pool_mode = transaction` in PgBouncer, does not work.
 
-### 5.8. Logging
+`status`, `list`, `head` and `verify` only read. They work with a read-only database user and do not wait for the lock.
+
+### 5.8. History Tables
+
+Migretti keeps its history in the tables `_migrations` and `_migrations_log`. By default they are in the first existing schema of the `search_path`, and the first command that writes creates them.
+
+You can also name the schema in `mg.yaml`, which makes the location independent of the `search_path`:
+
+```yaml
+history_schema: public
+```
+
+The setting also works when the connection comes from `MG_DATABASE_URL`. There is no environment variable for it, because a variable would also reach other tools that run Migretti for their own tables.
+
+Set it if several projects or tenants share a database, or if a migration creates a schema that comes first in the `search_path`. Otherwise Migretti would start a second, empty history in that schema and run your migrations again. To prevent this, it stops when it finds the history of your migrations in a later schema of the `search_path`, and the error names this setting. When the new schema is the one named after the database user and the recorded checksums match your files, Migretti continues with the existing history.
+
+### 5.9. Logging
 
 For machine-readable output, use the JSON logging flag:
 
@@ -222,8 +274,37 @@ For machine-readable output, use the JSON logging flag:
 mg apply --json-log
 ```
 
-Logs are written to stderr; stdout carries only command output (status tables, created file paths), so both streams stay individually parseable.
+Migretti writes logs to stderr, and status tables and the paths of created files to stdout.
 
-## 6. LICENSE
+`--verbose` also shows the notices of the PostgreSQL server. Warnings of the server are always shown.
+
+## 6. USE FROM PYTHON
+
+```python
+from migretti.core import apply_migrations, get_migration_status
+
+apply_migrations()
+print(get_migration_status())
+```
+
+The functions read `mg.yaml` and `migrations/` in the current directory and raise `RuntimeError`, `ValueError`, `OSError` or `psycopg.Error` when they fail. In an asynchronous program, call them from a thread, because they block.
+
+The functions read `.env` files each time they load the configuration. If your program must not use the profile of the surrounding project, set `MG_ENV=default`. Removing `MG_ENV` is not enough, because a `.env` file can set it again.
+
+## 7. UPGRADING TO 0.11
+
+The history tables of releases 0.9 and 0.10 stay valid, and applied migrations do not run again. Install 0.11 on all machines that share a database before you use it. Release 0.10 does not know the status `running` and would not stop at a migration that was interrupted.
+
+Check these points before you upgrade:
+
+- **libpq.** Releases up to 0.9.4 installed a copy of `libpq` with `psycopg[binary]`. Now the system must provide it.
+- **`.env`.** Migretti no longer reads a `.env` file outside your repository. Earlier releases looked above the directory where the package is installed. If such a file contains `MG_` variables, Migretti names it in a warning. The `.env` files of your own repository are now always read, so check whether one of them sets `MG_DATABASE_URL`, because that variable wins over `mg.yaml`.
+- **Transaction commands.** A migration or seed with `COMMIT`, `ROLLBACK` or `SAVEPOINT` inside is refused. Earlier releases ran it and could leave it half applied. This concerns migrations that you still have to apply, the files from which you build a new database, and the `down` SQL of a rollback.
+- **Session settings.** A `SET` in one migration no longer affects the ones after it. If your migrations rely on that, a new database will differ from your existing ones. Put the `SET` into the files that need it, or into the connection string.
+- **Markers.** A misspelled or repeated `-- migrate:` line is an error. Earlier releases ignored it.
+- **Exit status.** A missing `migrations/` directory and a declined confirmation now give status 1.
+- **Configuration.** An unknown hook name or an invalid `lock_id` is an error. Earlier releases ignored the hook and used the default lock.
+
+## 8. LICENSE
 
 This software is released under the **Apache License 2.0**.

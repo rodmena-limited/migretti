@@ -10,8 +10,10 @@ You are an AI agent using `migretti` (mg) to manage database migrations for a Py
 ## Core Rules
 1. **Migrations Directory**: All SQL files reside in `migrations/`. Do not create them manually; use `mg create`.
 2. **File Format**: Each file has a ULID prefix. Content is split into `-- migrate: up` and `-- migrate: down`.
-3. **Atomicity**: Transactional by default. Use `-- migrate: no-transaction` header for concurrent index creation.
-4. **Configuration**: Managed via `mg.yaml` or `MG_DATABASE_URL`.
+3. **Atomicity**: Each migration runs in a transaction that migretti controls. Do not write `BEGIN`, `COMMIT`, `ROLLBACK` or `SAVEPOINT`. Use the `-- migrate: no-transaction` header for `CREATE INDEX CONCURRENTLY`.
+4. **Session state**: The role and all settings are reset after each migration. Repeat `SET search_path` or `SET ROLE` in each file that needs it.
+5. **Applied files**: Do not edit a migration that is already applied. Create a new one.
+6. **Configuration**: Managed via `mg.yaml` or `MG_DATABASE_URL`. `history_schema` in `mg.yaml` names the schema of the history tables.
 
 ## Command Reference
 
@@ -32,15 +34,17 @@ You are an AI agent using `migretti` (mg) to manage database migrations for a Py
 - Rolling back a migration with no `down` SQL is refused unless `--allow-missing-down` is passed.
 
 ### Recovery
-- `mg fix <id> --applied`: After a partial (dirty) failure you repaired by hand, mark the migration as applied.
-- `mg fix <id> --remove`: After undoing a partial failure by hand, make the migration pending again.
+A failed or interrupted non-transactional migration has the status `failed`, `running` or `rolling_back` and blocks `apply` and `rollback`. Inspect the database first, then use one of these commands:
+- `mg fix <id> --applied`: The change is completely in place. Mark the migration as applied. On an applied migration this updates only the checksum.
+- `mg fix <id> --remove`: The change is completely undone. Make the migration pending again.
 
 ### Advanced
-- `mg apply --dry-run`: Validate SQL by executing it inside a transaction that is rolled back.
-  Note: this is not read-only — sequences advance and DDL takes its usual locks while running.
+- `mg apply --dry-run`: Run all pending migrations in one transaction and roll it back. Hooks do not run.
+  Note: this is not read-only. Sequences advance, and locks are held until the last migration is checked.
 - `mg apply --env prod` or `mg --env prod apply`: Target an environment profile from `mg.yaml` (both orders work).
   An `--env` name that is not defined in `mg.yaml` is an error.
 - `mg apply --allow-out-of-order`: Apply migrations that sort before already-applied ones (after branch merges).
+- `mg squash <name>`: Combine all pending migrations into one file.
 
 ## Typical Workflow for Agent
 1. Check current status: `mg status`

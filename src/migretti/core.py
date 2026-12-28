@@ -1,246 +1,201 @@
-import os
-import glob
-import hashlib
-import re
+"""The operations behind the mg commands."""
+
+from contextlib import contextmanager
+from typing import Any, Dict, Generator, List, Optional, Sequence, Tuple
+
 import psycopg
-import sqlparse
-from typing import Tuple, List, Set, Optional, Dict, Any
-from migretti.db import (
-    get_connection,
+
+from migretti.config import load_config, load_hooks
+from migretti.db import advisory_lock, get_connection, get_lock_id
+from migretti.files import (
+    Migration,
+    calculate_checksum,
+    get_migration_files,
+    load_migration,
+    parse_migration_sql,
+    read_file,
+    require_migrations_dir,
+)
+from migretti.history import (
+    APPLIED,
+    History,
+    Record,
+    check_failed_migrations,
     ensure_schema,
-    advisory_lock,
-    get_lock_id,
+    get_applied_migrations,
+    get_applied_migrations_details,
     tracking_tables_exist,
 )
+from migretti.hooks import run_hook
 from migretti.logging_setup import get_logger
-from migretti.hooks import execute_hook
+from migretti.runner import DOWN, UP, apply_one, roll_back_one, section_script
+from migretti.runner import dry_run as run_dry
+from migretti.sql_split import has_statements
+
+__all__ = [
+    "apply_migrations",
+    "calculate_checksum",
+    "check_failed_migrations",
+    "ensure_schema",
+    "fix_migration",
+    "get_applied_migrations",
+    "get_applied_migrations_details",
+    "get_head",
+    "get_migration_files",
+    "get_migration_status",
+    "locked_connection",
+    "parse_migration_sql",
+    "refuse_dirty",
+    "rollback_migrations",
+    "tracking_tables_exist",
+    "verify_checksums",
+]
 
 logger = get_logger()
 
-# _migrations.id is VARCHAR(26); validating here means a bad id fails before
-# any SQL runs instead of after it.
-MIGRATION_ID_RE = re.compile(r"^[A-Za-z0-9]{1,26}$")
+
+def _history_schema(env: Optional[str]) -> Optional[str]:
+    schema: Optional[str] = load_config(env=env).get("history_schema")
+    return schema
 
 
-def parse_migration_sql(
-    content: str, filepath: str = "<unknown>"
-) -> Tuple[str, str, bool]:
-    lines = content.splitlines()
-    up_sql = []
-    down_sql = []
-    current_section = None
-    no_transaction = False
-    found_up = False
-    found_down = False
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("-- migrate: up"):
-            current_section = "up"
-            found_up = True
-            continue
-        elif stripped.startswith("-- migrate: down"):
-            current_section = "down"
-            found_down = True
-            continue
-        elif stripped.startswith("-- migrate: no-transaction"):
-            no_transaction = True
-            continue
-
-        if current_section == "up":
-            up_sql.append(line)
-        elif current_section == "down":
-            down_sql.append(line)
-
-    up_sql_str = "\n".join(up_sql).strip()
-    down_sql_str = "\n".join(down_sql).strip()
-
-    # Validate up section (required)
-    if not found_up:
-        raise ValueError(f"Migration {filepath} missing '-- migrate: up' marker")
-    if not up_sql_str:
-        raise ValueError(f"Migration {filepath} has empty '-- migrate: up' section")
-
-    # Warn about missing down section
-    if not found_down or not down_sql_str:
-        logger.warning(f"Migration {filepath} has no '-- migrate: down' section")
-
-    return up_sql_str, down_sql_str, no_transaction
-
-
-def calculate_checksum(content: str) -> str:
-    return hashlib.sha256(content.encode("utf-8")).hexdigest()
-
-
-def get_migration_files() -> List[Tuple[str, str, str]]:
-    """
-    Returns list of (id, name, filepath) sorted by id.
-
-    Ids sort as strings; `mg create` produces fixed-width ULIDs which sort
-    chronologically. Malformed filenames are skipped with a warning; invalid,
-    duplicate or oversized ids are rejected outright rather than silently
-    misordered or failed mid-apply.
-    """
-    if not os.path.exists("migrations"):
-        return []
-
-    files = glob.glob(os.path.join("migrations", "*.sql"))
-    migrations = []
-    seen_ids: Dict[str, str] = {}
-    for f in sorted(files):
-        basename = os.path.basename(f)
-        # format: <id>_<slug>.sql
-        parts = basename.split("_", 1)
-        if len(parts) < 2 or not parts[0]:
-            logger.warning(
-                f"Skipping {f}: migration filenames must look like '<id>_<name>.sql'."
-            )
-            continue
-        mig_id = parts[0]
-        name = parts[1][:-4] if parts[1].endswith(".sql") else parts[1]
-        if not name:
-            logger.warning(
-                f"Skipping {f}: migration filenames must look like '<id>_<name>.sql'."
-            )
-            continue
-        if not MIGRATION_ID_RE.match(mig_id):
-            raise ValueError(
-                f"Invalid migration id '{mig_id}' in {f}: ids must be 1-26 "
-                "alphanumeric characters."
-            )
-        if mig_id in seen_ids:
-            raise ValueError(
-                f"Duplicate migration id '{mig_id}': {seen_ids[mig_id]} and {f}."
-            )
-        seen_ids[mig_id] = f
-        migrations.append((mig_id, name, f))
-
-    id_lengths = {len(mig_id) for mig_id in seen_ids}
-    if len(id_lengths) > 1:
-        logger.warning(
-            "Migration ids have mixed lengths; ids sort as strings, so e.g. '10' "
-            "applies before '2'. Prefer fixed-width ids (`mg create` ULIDs)."
-        )
-
-    migrations.sort(key=lambda x: x[0])
-    return migrations
-
-
-def get_applied_migrations(conn: psycopg.Connection[Any]) -> Set[str]:
-    with conn.cursor() as cur:
-        # Only consider successfully applied migrations as "done"
-        cur.execute("SELECT id FROM _migrations WHERE status = 'applied'")
-        return {row[0] for row in cur.fetchall()}
-
-
-def check_failed_migrations(conn: psycopg.Connection[Any]) -> List[Tuple[str, str]]:
-    with conn.cursor() as cur:
-        cur.execute("SELECT id, name FROM _migrations WHERE status = 'failed'")
-        return cur.fetchall()
-
-
-def get_applied_migrations_details(
-    conn: psycopg.Connection[Any],
-) -> List[Tuple[str, str, str]]:
-    """Returns list of (id, name, checksum) sorted by applied_at DESC, id DESC."""
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT id, name, checksum FROM _migrations WHERE status = 'applied' ORDER BY applied_at DESC, id DESC"
-        )
-        return cur.fetchall()
-
-
-def _current_user() -> str:
-    try:
-        return os.getlogin()
-    except OSError:
-        return "system"
-
-
-def _read_migration(filepath: str) -> str:
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            return f.read()
-    except OSError as e:
-        logger.error(f"Error reading {filepath}: {e}")
-        raise
-
-
-def verify_checksums(env: Optional[str] = None) -> bool:
-    """
-    Verifies that applied migrations match files on disk — in both directions:
-    a changed file and a missing file are both failures.
-    """
+@contextmanager
+def locked_connection(
+    env: Optional[str],
+) -> Generator[psycopg.Connection[Any], None, None]:
+    """Open a connection and hold the advisory lock of the profile."""
+    lock_id = get_lock_id(env=env)
     conn = get_connection(env=env)
     try:
-        if not tracking_tables_exist(conn):
-            logger.info("No migration tracking tables found; nothing applied yet.")
-            return True
-
-        applied = get_applied_migrations_details(conn)
-        files_by_id = {m[0]: m[2] for m in get_migration_files()}
-
-        issues = []
-
-        for mig_id, name, stored_checksum in applied:
-            filepath = files_by_id.get(mig_id)
-            if filepath is None:
-                issues.append(
-                    f"Applied migration {mig_id} ({name}) has no file on disk."
-                )
-                continue
-            try:
-                with open(filepath, "r", encoding="utf-8") as f:
-                    content = f.read()
-            except OSError as e:
-                issues.append(f"Error reading {filepath}: {e}")
-                continue
-
-            if calculate_checksum(content) != stored_checksum:
-                issues.append(f"Checksum mismatch for {mig_id} ({name})")
-
-        if issues:
-            for issue in issues:
-                logger.error(issue)
-            return False
-
-        logger.info("All applied migrations match files on disk.")
-        return True
+        with advisory_lock(conn, lock_id=lock_id):
+            yield conn
     finally:
         conn.close()
 
 
-def _dry_run_verify(
-    conn: psycopg.Connection[Any],
-    mig_id: str,
-    sql: str,
-    no_transaction: bool,
-    action: str,
-) -> None:
-    """
-    Execute SQL in its own transaction and roll it back.
-
-    This catches invalid SQL early, but it is not side-effect free: sequences
-    advance, and DDL takes its usual locks while each statement runs.
-    """
-    if no_transaction:
-        logger.info("[DRY RUN] Skipping verification for non-transactional migration.")
-        return
-    if not sql.strip():
-        return
+@contextmanager
+def _reading_history(env: Optional[str]) -> Generator[Optional[History], None, None]:
+    conn = get_connection(env=env)
     try:
-        with conn.transaction():
-            with conn.cursor() as cur:
-                logger.info(
-                    f"[DRY RUN] Verifying {action} SQL for {mig_id} "
-                    "(executed, then rolled back)..."
-                )
-                cur.execute(sql)
-                raise psycopg.Rollback()  # Force rollback (swallowed by transaction())
-    except Exception as e:
-        logger.error(f"[DRY RUN] {action} SQL verification FAILED: {e}")
-        raise
-    logger.info("[DRY RUN] Verification successful. Changes rolled back.")
+        yield History.find(conn, _history_schema(env))
+    finally:
+        conn.close()
+
+
+def _existing_history(
+    conn: psycopg.Connection[Any], env: Optional[str], dry_run: bool = False
+) -> Optional[History]:
+    history = History.find(conn, _history_schema(env))
+    if history is not None and not dry_run:
+        history.ensure_tables()
+    return history
+
+
+def refuse_dirty(records: Sequence[Record]) -> None:
+    dirty = [r for r in records if r.status != APPLIED]
+    if not dirty:
+        return
+    logger.error("❌ Database is in a DIRTY STATE. These migrations did not finish:")
+    for record in dirty:
+        logger.error(f"  - {record.id} ({record.name}), status {record.status}")
+    logger.error(
+        "Bring the database into a known state by hand. Then run "
+        "'mg fix <id> --applied' if the migration is now completely in place, or "
+        "'mg fix <id> --remove' if it is completely undone."
+    )
+    raise RuntimeError("Dirty database state.")
+
+
+def _refuse_out_of_order(
+    pending: Sequence[Tuple[str, str, str]], applied: Dict[str, Record]
+) -> None:
+    if not applied:
+        return
+    newest = max(applied)
+    out_of_order = [entry for entry in pending if entry[0] < newest]
+    if not out_of_order:
+        return
+    for mig_id, name, _ in out_of_order:
+        logger.error(
+            f"Out-of-order migration: {mig_id} ({name}) sorts before "
+            f"already-applied {newest}."
+        )
+    raise RuntimeError(
+        "Out-of-order migrations detected (this usually happens after merging a "
+        "branch). Review them, then re-run with --allow-out-of-order to apply anyway."
+    )
+
+
+def apply_migrations(
+    limit: Optional[int] = None,
+    env: Optional[str] = None,
+    dry_run: bool = False,
+    allow_out_of_order: bool = False,
+) -> None:
+    require_migrations_dir()
+    hooks = load_hooks(env=env)
+    if dry_run:
+        logger.info("[DRY RUN] Hooks are not executed.")
+    else:
+        run_hook("pre_apply", hooks)
+
+    with locked_connection(env) as conn:
+        history = (
+            _existing_history(conn, env, dry_run=True)
+            if dry_run
+            else History.open(conn, _history_schema(env))
+        )
+        records = history.records() if history else []
+        refuse_dirty(records)
+        applied = {r.id: r for r in records}
+        pending = [m for m in get_migration_files() if m[0] not in applied]
+        if not pending:
+            logger.info("No pending migrations.")
+            return
+        if not allow_out_of_order:
+            _refuse_out_of_order(pending, applied)
+
+        selected = pending if limit is None else pending[:limit]
+        logger.info(
+            f"Found {len(pending)} pending migration(s); applying {len(selected)}."
+        )
+        plans = []
+        for entry in selected:
+            migration = load_migration(entry)
+            plans.append((migration, section_script(migration, UP)))
+
+        if dry_run or history is None:
+            run_dry(lambda: History.open(conn, _history_schema(env)), conn, plans, UP)
+            return
+        for migration, script in plans:
+            logger.info(f"Applying {migration.id} - {migration.name}...")
+            try:
+                apply_one(history, migration, script)
+            except Exception as e:
+                logger.error(f"Failed to apply {migration.id}: {e}")
+                raise
+            logger.info(f"Applied {migration.id}.")
+    run_hook("post_apply", hooks)
+
+
+def _rollback_plan(
+    record: Record, paths: Dict[str, str], allow_missing_down: bool
+) -> Tuple[Migration, str]:
+    path = paths.get(record.id)
+    if path is None:
+        raise RuntimeError(
+            f"File for migration {record.id} ({record.name}) not found; cannot roll back."
+        )
+    migration = load_migration((record.id, record.name, path), strict=False)
+    if migration.checksum != record.checksum:
+        logger.warning(f"{path} has changed since it was applied; its present down SQL runs.")
+    if not has_statements(migration.down) and not allow_missing_down:
+        raise RuntimeError(
+            f"Migration {migration.label} has no '-- migrate: down' SQL. Rolling it back "
+            "would delete its history while leaving its schema changes in place. Pass "
+            "--allow-missing-down to do this anyway."
+        )
+    return migration, section_script(migration, DOWN)
 
 
 def rollback_migrations(
@@ -251,360 +206,151 @@ def rollback_migrations(
 ) -> None:
     if steps < 1:
         raise ValueError(f"steps must be a positive integer, got {steps}.")
-    execute_hook("pre_rollback", env=env)
-    conn = get_connection(env=env)
-    lock_id = get_lock_id(env=env)
-    try:
-        with advisory_lock(conn, lock_id=lock_id):
-            ensure_schema(conn)
+    require_migrations_dir()
+    hooks = load_hooks(env=env)
+    if dry_run:
+        logger.info("[DRY RUN] Hooks are not executed.")
+    else:
+        run_hook("pre_rollback", hooks)
 
-            applied = get_applied_migrations_details(conn)
-            if not applied:
-                logger.info("No migrations to rollback.")
-                return
+    with locked_connection(env) as conn:
+        history = _existing_history(conn, env, dry_run)
+        records = history.records() if history else []
+        refuse_dirty(records)
+        if history is None or not records:
+            logger.info("No migrations to rollback.")
+            return
 
-            to_rollback = applied[:steps]
-            logger.info(f"Rolling back {len(to_rollback)} migration(s):")
-            for mig_id, name, _ in to_rollback:
-                logger.info(f"  - {mig_id} ({name})")
+        paths = {mig_id: path for mig_id, _, path in get_migration_files()}
+        plans = [
+            _rollback_plan(record, paths, allow_missing_down)
+            for record in records[:steps]
+        ]
+        logger.info(f"Rolling back {len(plans)} migration(s):")
+        for migration, _ in plans:
+            logger.info(f"  - {migration.label}")
 
-            id_to_path = {m[0]: m[2] for m in get_migration_files()}
-
-            # Validate the whole set up front so a run never stops halfway
-            # through with a surprise.
-            plans = []
-            for mig_id, name, _ in to_rollback:
-                filepath = id_to_path.get(mig_id)
-                if not filepath:
-                    raise RuntimeError(
-                        f"File for migration {mig_id} ({name}) not found; cannot roll back."
-                    )
-                content = _read_migration(filepath)
-                _, down_sql, no_transaction = parse_migration_sql(content, filepath)
-                if not down_sql.strip() and not allow_missing_down:
-                    raise RuntimeError(
-                        f"Migration {mig_id} ({name}) has no '-- migrate: down' SQL. "
-                        "Rolling it back would delete its history while leaving its "
-                        "schema changes in place. Pass --allow-missing-down to do "
-                        "this anyway."
-                    )
-                plans.append(
-                    (mig_id, name, down_sql, no_transaction, calculate_checksum(content))
-                )
-
-            for mig_id, name, down_sql, no_transaction, checksum in plans:
-                if dry_run:
-                    logger.info(f"[DRY RUN] Rolling back {mig_id} - {name}")
-                    logger.info(f"[DRY RUN] SQL:\n{down_sql}")
-                    _dry_run_verify(conn, mig_id, down_sql, no_transaction, "rollback")
-                    continue
-
-                logger.info(f"Rolling back {mig_id} - {name}...")
-
-                try:
-                    if no_transaction:
-                        # Connection is autocommit: statements run (and commit)
-                        # one at a time, as required by e.g. DROP INDEX CONCURRENTLY.
-                        with conn.cursor() as cur:
-                            if down_sql.strip():
-                                for stmt in sqlparse.split(down_sql):
-                                    if stmt.strip():
-                                        cur.execute(stmt)
-                        with conn.transaction():
-                            with conn.cursor() as cur:
-                                cur.execute(
-                                    "DELETE FROM _migrations WHERE id = %s", (mig_id,)
-                                )
-                                cur.execute(
-                                    """
-                                    INSERT INTO _migrations_log (migration_id, name, action, performed_by, checksum)
-                                    VALUES (%s, %s, 'DOWN', %s, %s)
-                                """,
-                                    (mig_id, name, _current_user(), checksum),
-                                )
-                    else:
-                        # One explicit transaction per migration: the down SQL
-                        # and its bookkeeping commit (or fail) atomically,
-                        # before the next migration starts.
-                        with conn.transaction():
-                            with conn.cursor() as cur:
-                                if down_sql.strip():
-                                    cur.execute(down_sql)
-                                cur.execute(
-                                    "DELETE FROM _migrations WHERE id = %s", (mig_id,)
-                                )
-                                cur.execute(
-                                    """
-                                    INSERT INTO _migrations_log (migration_id, name, action, performed_by, checksum)
-                                    VALUES (%s, %s, 'DOWN', %s, %s)
-                                """,
-                                    (mig_id, name, _current_user(), checksum),
-                                )
-                    logger.info(f"Rolled back {mig_id}.")
-                except Exception as e:
-                    logger.error(f"Failed to rollback {mig_id}: {e}")
-                    raise
-        execute_hook("post_rollback", env=env)
-    finally:
-        conn.close()
+        if dry_run:
+            run_dry(lambda: History.open(conn, _history_schema(env)), conn, plans, DOWN)
+            return
+        for migration, script in plans:
+            logger.info(f"Rolling back {migration.id} - {migration.name}...")
+            try:
+                roll_back_one(history, migration, script)
+            except Exception as e:
+                logger.error(f"Failed to rollback {migration.id}: {e}")
+                raise
+            logger.info(f"Rolled back {migration.id}.")
+    run_hook("post_rollback", hooks)
 
 
-def apply_migrations(
-    limit: Optional[int] = None,
-    env: Optional[str] = None,
-    dry_run: bool = False,
-    allow_out_of_order: bool = False,
-) -> None:
-    execute_hook("pre_apply", env=env)
-    conn = get_connection(env=env)
-    lock_id = get_lock_id(env=env)
-    try:
-        with advisory_lock(conn, lock_id=lock_id):
-            ensure_schema(conn)
-
-            # Check for dirty state
-            failed = check_failed_migrations(conn)
-            if failed:
-                logger.error("❌ Database is in a DIRTY STATE.")
-                logger.error("The following migrations failed partially:")
-                for fid, fname in failed:
-                    logger.error(f"  - {fid} ({fname})")
-                logger.error(
-                    "Fix the database state manually, then run "
-                    "'mg fix <id> --applied' (you completed the change by hand) or "
-                    "'mg fix <id> --remove' (you undid the partial change by hand)."
-                )
-                raise RuntimeError("Dirty database state.")
-
-            applied_ids = get_applied_migrations(conn)
-            all_migrations = get_migration_files()
-
-            pending = [m for m in all_migrations if m[0] not in applied_ids]
-
-            if not pending:
-                logger.info("No pending migrations.")
-                return
-
-            if applied_ids:
-                newest_applied = max(applied_ids)
-                out_of_order = [m for m in pending if m[0] < newest_applied]
-                if out_of_order and not allow_out_of_order:
-                    for mig_id, name, _ in out_of_order:
-                        logger.error(
-                            f"Out-of-order migration: {mig_id} ({name}) sorts before "
-                            f"already-applied {newest_applied}."
-                        )
-                    raise RuntimeError(
-                        "Out-of-order migrations detected (this usually happens after "
-                        "merging a branch). Review them, then re-run with "
-                        "--allow-out-of-order to apply anyway."
-                    )
-
-            total_pending = len(pending)
-            if limit is not None:
-                pending = pending[:limit]
-
-            logger.info(
-                f"Found {total_pending} pending migration(s); applying {len(pending)}."
+def fix_migration(mig_id: str, mark_applied: bool, env: Optional[str] = None) -> None:
+    """Set the recorded state of one migration without running its SQL."""
+    with locked_connection(env) as conn:
+        history = _existing_history(conn, env)
+        records = history.records() if history else []
+        record = next((r for r in records if r.id == mig_id), None)
+        if history is None or record is None:
+            raise RuntimeError(
+                f"No record of migration '{mig_id}' in the history; nothing to fix."
             )
-            if dry_run:
-                logger.info(
-                    "[DRY RUN] Note: SQL is executed against the database and rolled "
-                    "back; side effects such as sequence advancement persist, and DDL "
-                    "holds its usual locks while each statement runs."
-                )
-
-            for mig_id, name, filepath in pending:
-                content = _read_migration(filepath)
-                up_sql, _, no_transaction = parse_migration_sql(content, filepath)
-                checksum = calculate_checksum(content)
-
-                if dry_run:
-                    logger.info(f"[DRY RUN] Applying {mig_id} - {name}")
-                    logger.info(f"[DRY RUN] SQL:\n{up_sql}")
-                    _dry_run_verify(conn, mig_id, up_sql, no_transaction, "apply")
-                    continue
-
-                logger.info(f"Applying {mig_id} - {name}...")
-
-                try:
-                    if no_transaction:
-                        # Connection is autocommit: each statement commits on
-                        # its own, as required by e.g. CREATE INDEX CONCURRENTLY.
-                        with conn.cursor() as cur:
-                            if up_sql.strip():
-                                for stmt in sqlparse.split(up_sql):
-                                    if not stmt.strip():
-                                        continue
-                                    try:
-                                        cur.execute(stmt)
-                                    except Exception as stmt_err:
-                                        # Earlier statements already committed:
-                                        # record the partial application as a
-                                        # dirty state before propagating.
-                                        logger.error(f"Statement failed: {stmt_err}")
-                                        cur.execute(
-                                            """
-                                            INSERT INTO _migrations (id, name, checksum, status)
-                                            VALUES (%s, %s, %s, 'failed')
-                                            ON CONFLICT (id) DO UPDATE SET status = 'failed', applied_at = NOW()
-                                        """,
-                                            (mig_id, name, checksum),
-                                        )
-                                        raise
-                        with conn.transaction():
-                            with conn.cursor() as cur:
-                                cur.execute(
-                                    """
-                                    INSERT INTO _migrations (id, name, checksum, status)
-                                    VALUES (%s, %s, %s, 'applied')
-                                    ON CONFLICT (id) DO UPDATE SET status = 'applied', checksum = EXCLUDED.checksum, applied_at = NOW()
-                                """,
-                                    (mig_id, name, checksum),
-                                )
-                                cur.execute(
-                                    """
-                                    INSERT INTO _migrations_log (migration_id, name, action, performed_by, checksum)
-                                    VALUES (%s, %s, 'UP', %s, %s)
-                                """,
-                                    (mig_id, name, _current_user(), checksum),
-                                )
-                    else:
-                        # One explicit transaction per migration: the SQL and
-                        # its bookkeeping are durable before "Applied" is
-                        # logged and before the next migration starts.
-                        with conn.transaction():
-                            with conn.cursor() as cur:
-                                if up_sql.strip():
-                                    cur.execute(up_sql)
-                                cur.execute(
-                                    """
-                                    INSERT INTO _migrations (id, name, checksum)
-                                    VALUES (%s, %s, %s)
-                                """,
-                                    (mig_id, name, checksum),
-                                )
-                                cur.execute(
-                                    """
-                                    INSERT INTO _migrations_log (migration_id, name, action, performed_by, checksum)
-                                    VALUES (%s, %s, 'UP', %s, %s)
-                                """,
-                                    (mig_id, name, _current_user(), checksum),
-                                )
-                    logger.info(f"Applied {mig_id}.")
-                except Exception as e:
-                    logger.error(f"Failed to apply {mig_id}: {e}")
-                    raise
-        execute_hook("post_apply", env=env)
-    finally:
-        conn.close()
-
-
-def fix_migration(
-    mig_id: str, mark_applied: bool, env: Optional[str] = None
-) -> None:
-    """
-    Repair the recorded state of a migration after a partial (dirty) failure.
-
-    mark_applied=True: the operator completed the change by hand — mark the
-    row as applied. mark_applied=False: the operator undid the partial change
-    by hand — remove the row so the migration is pending again.
-    """
-    conn = get_connection(env=env)
-    lock_id = get_lock_id(env=env)
-    try:
-        with advisory_lock(conn, lock_id=lock_id):
-            ensure_schema(conn)
-
-            checksum: Optional[str] = None
-            files_by_id = {m[0]: m[2] for m in get_migration_files()}
-            filepath = files_by_id.get(mig_id)
-            if filepath:
-                try:
-                    with open(filepath, "r", encoding="utf-8") as f:
-                        checksum = calculate_checksum(f.read())
-                except OSError:
-                    pass
-
-            with conn.transaction():
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT name, status FROM _migrations WHERE id = %s", (mig_id,)
-                    )
-                    row = cur.fetchone()
-                    if row is None:
-                        raise RuntimeError(
-                            f"No record of migration '{mig_id}' in _migrations; nothing to fix."
-                        )
-                    name, status = row
-
-                    if mark_applied:
-                        if checksum is not None:
-                            cur.execute(
-                                "UPDATE _migrations SET status = 'applied', checksum = %s, applied_at = NOW() WHERE id = %s",
-                                (checksum, mig_id),
-                            )
-                        else:
-                            cur.execute(
-                                "UPDATE _migrations SET status = 'applied', applied_at = NOW() WHERE id = %s",
-                                (mig_id,),
-                            )
-                        action_desc = "marked as applied"
-                    else:
-                        cur.execute(
-                            "DELETE FROM _migrations WHERE id = %s", (mig_id,)
-                        )
-                        action_desc = "removed from history (pending again)"
-
-                    cur.execute(
-                        """
-                        INSERT INTO _migrations_log (migration_id, name, action, performed_by, checksum)
-                        VALUES (%s, %s, 'FIX', %s, %s)
-                    """,
-                        (mig_id, name, _current_user(), checksum),
-                    )
-            logger.info(
-                f"Migration {mig_id} ({name}) {action_desc}. Previous status: {status}."
+        if record.status == APPLIED:
+            effect = (
+                "Only its checksum is updated."
+                if mark_applied
+                else "The next 'mg apply' runs its SQL again."
             )
-    finally:
-        conn.close()
+            logger.warning(
+                f"Migration {mig_id} ({record.name}) was not dirty. {effect}"
+            )
+
+        checksum = record.checksum
+        if mark_applied:
+            paths = {i: path for i, _, path in get_migration_files()}
+            if mig_id in paths:
+                checksum = calculate_checksum(read_file(paths[mig_id]))
+
+        with conn.transaction():
+            if mark_applied:
+                if checksum is not None:
+                    history.set_checksum(mig_id, checksum)
+                if record.status != APPLIED:
+                    history.set_applied(mig_id)
+                result = "marked as applied"
+            else:
+                history.delete(mig_id)
+                result = "removed from the history; it is pending again"
+            history.log(mig_id, record.name, "FIX", checksum)
+        logger.info(
+            f"Migration {mig_id} ({record.name}) {result}. Previous status: {record.status}."
+        )
 
 
-def get_migration_status(env: Optional[str] = None) -> List[Dict[str, str]]:
-    """Read-only: never creates or alters tracking tables."""
-    conn = get_connection(env=env)
-    try:
-        db_status: Dict[str, str] = {}
-        if tracking_tables_exist(conn):
-            with conn.cursor() as cur:
-                cur.execute("SELECT id, status FROM _migrations")
-                db_status = {row[0]: row[1] for row in cur.fetchall()}
+def verify_checksums(env: Optional[str] = None) -> bool:
+    """Compare every applied migration with its file; changed and missing files fail."""
+    require_migrations_dir()
+    with _reading_history(env) as history:
+        if history is None:
+            logger.info("No migration history found; nothing applied yet.")
+            return True
+        records = history.records()
 
-        all_migrations = get_migration_files()  # [(id, name, path)]
+    applied = [r for r in records if r.status == APPLIED]
+    for record in records:
+        if record.status != APPLIED:
+            logger.warning(
+                f"Migration {record.id} ({record.name}) did not finish "
+                f"(status {record.status}) and is not verified."
+            )
 
-        status_list = []
-        for mig_id, name, _ in all_migrations:
-            status = db_status.get(mig_id, "pending")
-            status_list.append({"id": mig_id, "name": name, "status": status})
-        return status_list
-    finally:
-        conn.close()
+    paths = {mig_id: path for mig_id, _, path in get_migration_files()}
+    issues = []
+    for record in applied:
+        path = paths.get(record.id)
+        if path is None:
+            issues.append(
+                f"Applied migration {record.id} ({record.name}) has no file on disk."
+            )
+        elif calculate_checksum(read_file(path)) != record.checksum:
+            issues.append(f"Checksum mismatch for {record.id} ({record.name})")
+
+    for issue in issues:
+        logger.error(issue)
+    if not issues:
+        logger.info("All applied migrations match files on disk.")
+    return not issues
+
+
+def get_migration_status(
+    env: Optional[str] = None, include_missing: bool = False
+) -> List[Dict[str, str]]:
+    """Return id, name and status of every migration file, sorted by id.
+
+    include_missing: also return the history rows that have no file. These have the
+    key "file" with the value "missing".
+    """
+    files = get_migration_files()
+    with _reading_history(env) as history:
+        records = {r.id: r for r in history.records()} if history else {}
+
+    result = []
+    for mig_id, name, _ in files:
+        record = records.pop(mig_id, None)
+        status = record.status if record else "pending"
+        result.append({"id": mig_id, "name": name, "status": status})
+    for record in records.values() if include_missing else ():
+        result.append(
+            {
+                "id": record.id,
+                "name": record.name,
+                "status": record.status,
+                "file": "missing",
+            }
+        )
+    return sorted(result, key=lambda item: item["id"])
 
 
 def get_head(env: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Read-only: reports the newest successfully applied migration."""
-    conn = get_connection(env=env)
-    try:
-        if not tracking_tables_exist(conn):
-            return None
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT id, name, applied_at FROM _migrations WHERE status = 'applied' "
-                "ORDER BY applied_at DESC, id DESC LIMIT 1"
-            )
-            row = cur.fetchone()
-            if row:
-                return {"id": row[0], "name": row[1], "applied_at": row[2]}
-            return None
-    finally:
-        conn.close()
+    """Return the latest applied migration."""
+    with _reading_history(env) as history:
+        return history.head() if history else None

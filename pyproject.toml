@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "migretti"
-version = "0.10.0"
+dynamic = ["version"]
 description = "A database migration tool for Python applications."
 readme = "README.md"
 requires-python = ">=3.8"
@@ -21,10 +21,9 @@ classifiers = [
   "Operating System :: OS Independent",
 ]
 dependencies = [
-  "psycopg",
+  "psycopg>=3.2",
   "pyyaml",
   "python-dotenv",
-  "sqlparse",
 ]
 
 [project.urls]
@@ -47,5 +46,14 @@ dev = [
 migretti = "migretti.__main__:main"
 mg = "migretti.__main__:main"
 
+[tool.hatch.version]
+path = "src/migretti/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/migretti"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/audit", "/README.md", "/LICENSE"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "PLW1510"]

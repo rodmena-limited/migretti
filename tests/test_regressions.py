@@ -11,7 +11,7 @@ import pytest
 
 import migretti.config as config_mod
 from migretti.__main__ import build_parser
-from migretti.config import load_config, _interpolate_env_vars
+from migretti.config import load_config
 from migretti.core import get_migration_files, rollback_migrations
 from migretti.db import get_lock_id
 from migretti.safety import check_prod_protection
@@ -115,13 +115,17 @@ def test_h3_unset_braced_var_is_an_error(monkeypatch, tmp_path):
         load_config()
 
 
-def test_h3_escaped_dollar_brace_is_literal(monkeypatch):
+def test_h3_escaped_dollar_brace_is_literal(monkeypatch, tmp_path):
     monkeypatch.delenv("FOO", raising=False)
-    assert _interpolate_env_vars("password: $${FOO}") == "password: ${FOO}"
+    (tmp_path / "mg.yaml").write_text(
+        "database:\n  password: $${FOO}\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    assert load_config()["database"]["password"] == "${FOO}"
 
 
 def test_h3_url_override_of_explicit_env_warns(monkeypatch, tmp_path, caplog):
-    config_mod._warned_url_override.clear()
+    config_mod._warned_overrides.clear()
     _write_envs_config(tmp_path)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MG_DATABASE_URL", "postgresql://u:p@h/x")
@@ -184,7 +188,7 @@ def test_m2_dry_run_still_prompts_on_prod(monkeypatch):
 
     with pytest.raises(SystemExit) as e:
         check_prod_protection(Args())
-    assert e.value.code == 0
+    assert e.value.code == 1
 
 
 def test_m2_yes_flag_skips_prompt():
@@ -209,7 +213,7 @@ def test_m6_seed_run_gated_on_prod(monkeypatch):
 
     with pytest.raises(SystemExit) as e:
         cmd_seed(Args())
-    assert e.value.code == 0
+    assert e.value.code == 1
 
 
 # --- M3/M7: migration scanner validation -------------------------------------
@@ -266,16 +270,12 @@ def test_m7_mixed_width_ids_warn(monkeypatch, tmp_path, caplog):
 # --- L8: lock_id must be a real integer --------------------------------------
 
 
-def test_l8_bool_lock_id_rejected(monkeypatch, tmp_path):
-    (tmp_path / "mg.yaml").write_text("lock_id: true\n", encoding="utf-8")
+@pytest.mark.parametrize("value", ["true", "not_a_number"])
+def test_l8_invalid_lock_id_rejected(monkeypatch, tmp_path, value):
+    (tmp_path / "mg.yaml").write_text(f"lock_id: {value}\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    assert get_lock_id() == 894321
-
-
-def test_l8_string_lock_id_rejected(monkeypatch, tmp_path):
-    (tmp_path / "mg.yaml").write_text("lock_id: not_a_number\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    assert get_lock_id() == 894321
+    with pytest.raises(RuntimeError, match="lock_id"):
+        get_lock_id()
 
 
 # --- L9: seed names are sanitized into seeds/ --------------------------------

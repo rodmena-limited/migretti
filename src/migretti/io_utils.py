@@ -1,46 +1,45 @@
 import os
-import tempfile
+import uuid
 from contextlib import contextmanager
-from typing import Generator, TextIO, cast
+from typing import Generator, TextIO
 
 
 @contextmanager
 def atomic_write(
-    filepath: str, mode: str = "w", encoding: str = "utf-8", exclusive: bool = False
+    filepath: str, *, exclusive: bool = False, private: bool = False
 ) -> Generator[TextIO, None, None]:
-    """
-    Open a file for atomic writing.
+    """Write to a temporary file and move it to filepath when the block succeeds.
 
-    1. Creates a temporary file in the same directory.
-    2. Yields the file object for writing.
-    3. On success: fsyncs, closes, and renames the temp file to the target (atomic).
-    4. On failure: deletes the temp file.
-
-    Args:
-        filepath: Target file path.
-        mode: File open mode (default 'w').
-        encoding: File encoding (default 'utf-8').
-        exclusive: If True, fails if target file already exists (simulates 'x' mode).
+    exclusive: raise FileExistsError if filepath exists.
+    private: create the file with mode 0600; otherwise the umask applies.
     """
     if exclusive and os.path.exists(filepath):
         raise FileExistsError(f"File '{filepath}' already exists.")
 
-    dir_name = os.path.dirname(os.path.abspath(filepath))
-    prefix = os.path.basename(filepath) + "."
-
-    # Create temp file in same directory to ensure atomic rename works (same filesystem)
-    fd, temp_path = tempfile.mkstemp(prefix=prefix, dir=dir_name, text=True)
-
+    temp_path = f"{os.path.abspath(filepath)}.{uuid.uuid4().hex}"
+    fd = os.open(
+        temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if private else 0o666
+    )
     try:
-        with os.fdopen(fd, mode, encoding=encoding) as f:
-            yield cast(TextIO, f)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            yield f
             f.flush()
             os.fsync(f.fileno())
-
-        # Atomic rename
-        os.replace(temp_path, filepath)
-    except Exception:
-        # Cleanup on error
+        if exclusive:
+            _move_exclusive(temp_path, filepath)
+        else:
+            os.replace(temp_path, filepath)
+    finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
-        raise
+
+
+def _move_exclusive(temp_path: str, filepath: str) -> None:
+    try:
+        os.link(temp_path, filepath)
+    except FileExistsError:
+        raise FileExistsError(f"File '{filepath}' already exists.") from None
+    except (OSError, AttributeError, NotImplementedError):
+        if os.path.exists(filepath):
+            raise FileExistsError(f"File '{filepath}' already exists.") from None
+        os.replace(temp_path, filepath)

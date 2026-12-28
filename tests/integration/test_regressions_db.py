@@ -332,12 +332,16 @@ def test_m5_read_commands_are_read_only(test_db, temp_project):
 
 
 def test_m1_underlying_error_not_masked(test_db, temp_project):
-    """A pre-existing foreign _migrations table used to surface as
-    'current transaction is aborted' from the unlock; the real error must
-    propagate instead."""
+    """A _migrations table of another tool is named in the error and stays unchanged."""
     with psycopg.connect(TEST_DB_URL, autocommit=True) as c:
         c.execute("CREATE TABLE _migrations (id varchar(26) PRIMARY KEY)")
     write_migration(f"{ID_A}_x.sql", "SELECT 1;")
 
-    with pytest.raises(psycopg.errors.UndefinedColumn):
+    with pytest.raises(RuntimeError, match="did not create it"):
         apply_migrations()
+
+    columns = q(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = '_migrations'"
+    )
+    assert columns == [("id",)]
