@@ -18,7 +18,7 @@ logger = get_logger()
 
 PIPE_TIMEOUT_SECONDS = 10
 _PACKAGE_DIRECTORIES = ("site-packages", "dist-packages")
-_SWITCH = "PYTHON_DOTENV_DISABLED"
+SWITCH = "PYTHON_DOTENV_DISABLED"
 _REFERENCE = re.compile(r"\$\{([^}:]*)(?::-([^}]*))?\}")
 
 
@@ -162,9 +162,11 @@ def _stored(name: str) -> Optional[object]:
 
 def _is_disabled(environ: Mapping[str, str]) -> bool:
     """True if python-dotenv loads nothing. Releases before 1.2.0 have no switch."""
-    value = environ.get(_SWITCH)
-    if not value or value != os.environ.get(_SWITCH):
+    value = environ.get(SWITCH)
+    if not value:
         return False
+    if value != os.environ.get(SWITCH):
+        return value.casefold() in ("1", "true", "t", "yes", "y")
     return load_dotenv(stream=io.StringIO("MIGRETTI")) is False
 
 
@@ -182,7 +184,7 @@ def load_env_file() -> List[str]:
         _searched.setdefault(directory, set()).update(paths)
         unreadable = []
         for path in paths:
-            if _is_disabled(os.environ) and _SWITCH not in loaded_elsewhere():
+            if _is_disabled(os.environ) and SWITCH not in loaded_elsewhere():
                 break
             before = set(os.environ)
             try:

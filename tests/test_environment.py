@@ -336,3 +336,30 @@ def test_switch_in_a_nearer_file_hides_the_farther_one(project):
             load_config()
     else:
         assert conninfo() == "postgresql://u@h/a"
+
+
+def test_switch_of_another_project_does_not_hide_the_production_question(project):
+    config = "envs: {production: {}}\n"
+    first = "PYTHON_DOTENV_DISABLED=1\nMG_DATABASE_URL=postgresql://u@h/a\n"
+    two_projects(project, first, "MG_ENV=production\n", config)
+    if environment._is_disabled(os.environ):
+        with pytest.raises(RuntimeError, match="in another directory"):
+            load_config()
+    else:
+        assert conninfo() == "postgresql://u@h/a"
+
+
+def test_switch_of_another_project_does_not_hide_an_equal_value(project):
+    config = "database: {user: '${V}', port: '2222'}\n"
+    two_projects(project, "PYTHON_DOTENV_DISABLED=1\nV=d\n", "V=d\n", config)
+    assert load_config()["database"] == {"user": "d", "port": 2222}
+
+
+def test_switch_with_another_value_in_each_project(project):
+    (project / ".env").write_text("PYTHON_DOTENV_DISABLED=0\nMG_DB_USER=a\n")
+    load_config()
+    (project / "inner/.env").write_text("PYTHON_DOTENV_DISABLED=1\n")
+    (project / "inner/mg.yaml").write_text("database: {host: h, dbname: b}\n")
+    os.chdir(project / "inner")
+    with pytest.raises(RuntimeError, match="MG_DB_USER.* was loaded from"):
+        load_config()

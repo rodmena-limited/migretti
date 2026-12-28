@@ -12,7 +12,7 @@ from migretti.config_file import (
     database_settings,
     select_profile,
 )
-from migretti.environment import environment_without, loaded_elsewhere
+from migretti.environment import SWITCH, environment_without, loaded_elsewhere
 from migretti.logging_setup import get_logger
 from migretti.safety import is_production
 
@@ -152,7 +152,7 @@ def _own_target(project: Project, elsewhere: Mapping[str, str]) -> Tuple[Target,
     if _names_database(settings, environ):
         filled = {name: os.environ[name] for name in missing if name in elsewhere}
         return _target(project, environ, {**environ, **filled}), True
-    both = [name for name in elsewhere if name in environ]
+    both = [name for name in elsewhere if name in environ or name == SWITCH]
     return _target(project, environment_without(both)), False
 
 

@@ -79,7 +79,7 @@ If `--env` or `MG_ENV` names a profile that is missing under `envs:`, Migretti s
 
 The `database` section of a profile replaces the top-level one completely. Repeat every key that the profile needs, for example `options` or `sslmode`. Migretti logs a warning that names the keys it no longer uses.
 
-In `mg.yaml`, `${VAR}` inserts the value of an environment variable exactly as it is, including characters that have a meaning in YAML. Migretti stops if a variable of the selected profile is not set. A bare `$` stays as it is, and `$${VAR}` gives the literal text `${VAR}`.
+In `mg.yaml`, `${VAR}` inserts the value of an environment variable exactly as it is, including characters that have a meaning in YAML. Migretti stops if a variable of the selected profile is not set. A bare `$` stays as it is, and `$${VAR}` gives the literal text `${VAR}`. The shell form `${VAR:-default}` is not supported and stays as text.
 
 `lock_id` must be an integer that fits into 64 bits, and all runners of one database must use the same number.
 
@@ -295,7 +295,7 @@ The setting also works when the connection comes from `MG_DATABASE_URL`. There i
 
 Set it if several projects or tenants share a database, or if a migration creates a schema that comes first in the `search_path`. Otherwise Migretti would start a second, empty history in that schema and run your migrations again. To prevent this, it stops when it finds the history of your migrations in a later schema of the `search_path`, and the error names this setting. When the new schema is the one named after the database user and the recorded checksums match your files, Migretti continues with the existing history.
 
-If `history_schema` names a schema that does not exist, Migretti creates it for a new project. If another schema already has the history of your migrations, the name is probably mistyped, and Migretti stops. For another tenant with a separate history, name the new schema in the `search_path` of the connection as well, or create it first. Migretti then starts the history and logs a warning.
+If `history_schema` names a schema that does not exist, Migretti creates it for a new project. If another schema already has the history of your migrations, the name is probably mistyped, and Migretti stops. For another tenant or service with a separate history, name the new schema in the `search_path` of the connection as well, or create it first. Migretti then starts the history and logs a warning.
 
 Migretti logs the same warning whenever it starts a new history while another one lists the same migrations. Check the `search_path` when you see it. A migration that changes the `search_path` of the database user has this effect on the next run.
 
@@ -330,7 +330,7 @@ If the new directory names no database, Migretti uses the variables that are alr
 
 The check covers the variables that Migretti itself has loaded. If your program loads the `.env` files, or if a test tool such as `monkeypatch` restores `os.environ`, Migretti takes the values as given by the caller and does not stop.
 
-Migretti does not compare the other variables of the first project, for example `PGSSLMODE` or a variable that only a script in a hook reads. They also apply to the second project.
+Migretti does not compare the other variables of the first project, for example `PGSSLMODE` or a variable that only a script in a hook reads. They also apply to the second project. If only the first project sets a variable that the `mg.yaml` of the second one refers to, for example in a hook, its value is inserted there.
 
 Other programs import the names below. They stay, and so do their parameters:
 
@@ -369,7 +369,7 @@ Check these points before you upgrade:
 - **`.env`.** Migretti no longer reads a `.env` file outside your repository. Earlier releases looked above the directory where the package is installed. If such a file contains `MG_` variables, Migretti names it in a warning. The `.env` files of your own repository are now always read, so check whether one of them sets `MG_DATABASE_URL`, because that variable wins over `mg.yaml`. If one of them cannot be read and the environment does not name the database, Migretti stops, even if `mg.yaml` contains a fixed connection string. It also stops if the file may select a profile with another database or history and you pass neither `--env` nor `MG_ENV`. Releases before 0.11.0 often ignored such a file. In 0.11.0 and 0.11.1 it stopped every command.
 - **Two projects in one process.** If a Python program runs the migrations of one project and then those of another, 0.11.2 stops when the `.env` file of the first one would change the target of the second one. Section 6 describes the rule. Earlier releases used the database of the first project.
 - **Transaction commands.** A migration or seed with `COMMIT`, `ROLLBACK` or `PREPARE TRANSACTION` inside is refused. Earlier releases ran it and could leave it half applied. Savepoints still work. This concerns migrations that you still have to apply, the files from which you build a new database, and the `down` SQL of a rollback.
-- **`history_schema`.** If the schema does not exist and another schema contains the history of the same migrations, 0.11.2 stops. Earlier releases created the schema and ran everything again. For a new tenant, create the schema first or name it in the `search_path`.
+- **`history_schema`.** If the schema does not exist and another schema contains the history of the same migrations, 0.11.2 stops. Earlier releases created the schema and ran everything again. For a new tenant or service, create the schema first or name it in the `search_path`.
 - **Session settings.** A `SET` in one migration no longer affects the ones after it. If your migrations rely on that, a new database will differ from your existing ones. Put the `SET` into the files that need it, or into the connection string.
 - **Markers.** A misspelled `-- migrate:` line is an error, and so is a second `up` or `down` marker after a section that contains SQL. Earlier releases ignored both. A repeated marker after an empty section is accepted from 0.11.1 on.
 - **NUL characters.** SQL that contains a NUL character is refused. Earlier releases ran only the part before it and recorded the whole migration as applied.

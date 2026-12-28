@@ -101,8 +101,9 @@ class History:
                 raise RuntimeError(
                     f"history_schema in mg.yaml names the schema '{schema}', which does "
                     f"not exist, but the history in schema '{other}' contains migrations "
-                    f"of this project. Set history_schema to '{other}' to continue that "
-                    f"history. To start a separate one, create the schema '{schema}' first."
+                    f"of this project. For a new tenant or service with a history of its "
+                    f"own, create the schema '{schema}' first. If the name is mistyped, "
+                    f"set history_schema to '{other}'."
                 )
             return None
 
