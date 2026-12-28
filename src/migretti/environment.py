@@ -6,6 +6,7 @@ import os
 import re
 import select
 import stat
+import threading
 import time
 from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
@@ -20,6 +21,14 @@ _PACKAGE_DIRECTORIES = ("site-packages", "dist-packages")
 _REFERENCE = re.compile(r"\$\{([^}:]*)(?::-([^}]*))?\}")
 
 
+_Assignments = List[Tuple[str, Optional[str]]]
+
+
+class _File(NamedTuple):
+    current: _Assignments
+    effective: _Assignments
+
+
 class _Loaded(NamedTuple):
     stored: object
     path: str
@@ -27,10 +36,21 @@ class _Loaded(NamedTuple):
 
 
 _loaded: Dict[str, _Loaded] = {}
-_files: Dict[str, List[Tuple[str, Optional[str]]]] = {}
+_files: Dict[str, _File] = {}
+_searched: Dict[str, Set[str]] = {}
+_lock = threading.RLock()
 _pipes: Dict[str, str] = {}
 _failed_pipes: Dict[str, Exception] = {}
 _warned: Set[str] = set()
+
+
+def _replace_lock() -> None:
+    global _lock
+    _lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_replace_lock)
 
 
 def _is_pipe(path: str) -> bool:
@@ -107,7 +127,7 @@ def _text(path: str) -> str:
     return _pipes[path]
 
 
-def _assignments(text: str) -> List[Tuple[str, Optional[str]]]:
+def _assignments(text: str) -> _Assignments:
     """Return the names and values of a .env file in order, also repeated names."""
     try:
         from dotenv.parser import parse_stream
@@ -125,7 +145,7 @@ def _own_values(path: str, environ: Dict[str, str]) -> Dict[str, str]:
         name = match.group(1)
         return environ.get(name, values.get(name, match.group(2))) or ""
 
-    for name, value in _files[path]:
+    for name, value in _files[path].effective:
         values[name] = value and _REFERENCE.sub(resolve, value)
     return {n: v for n, v in values.items() if v is not None and n not in environ}
 
@@ -139,6 +159,12 @@ def _stored(name: str) -> Optional[object]:
         return None
 
 
+def _is_disabled() -> bool:
+    """True if the switch of python-dotenv is set. Older releases do not know it."""
+    value = os.environ.get("PYTHON_DOTENV_DISABLED", "").casefold()
+    return value in ("1", "true", "t", "yes", "y")
+
+
 def load_env_file() -> List[str]:
     """Load the .env files from the current directory up to the repository root.
 
@@ -147,27 +173,42 @@ def load_env_file() -> List[str]:
     Returns the file that cannot be read, if there is one. The files after it are not
     loaded.
     """
-    directory = os.getcwd()
-    paths = _env_files(directory, within_project=True)
-    unreadable = []
-    for path in paths:
-        before = set(os.environ)
-        try:
-            text = _text(path)
-            if "\x00" in text:
-                raise ValueError("NUL character")
-            load_dotenv(stream=io.StringIO(text))
-        except (OSError, ValueError) as e:
-            unreadable.append(path)
-            _warn_unreadable(path, e)
-            break
-        added = set(os.environ) - before
-        for name in added:
-            _loaded[name] = _Loaded(_stored(name), path, directory)
-        if added or not any(entry.path == path for entry in _in_use().values()):
-            _files[path] = _assignments(text)
-    _warn_ignored_file(paths)
-    return unreadable
+    with _lock:
+        directory = os.getcwd()
+        paths = [] if _is_disabled() else _env_files(directory, within_project=True)
+        _searched.setdefault(directory, set()).update(paths)
+        unreadable = []
+        for path in paths:
+            before = set(os.environ)
+            try:
+                text = _text(path)
+                assignments = _assignments(text)
+                if any("\x00" in f"{name}{value}" for name, value in assignments):
+                    raise ValueError("NUL character")
+                load_dotenv(stream=io.StringIO(text))
+            except (OSError, ValueError) as e:
+                unreadable.append(path)
+                _warn_unreadable(path, e)
+                break
+            added = set(os.environ) - before
+            _remember(path, assignments, added)
+            for name in added:
+                _loaded[name] = _Loaded(_stored(name), path, directory)
+        _warn_ignored_file(paths)
+        return unreadable
+
+
+def _remember(path: str, assignments: _Assignments, added: Set[str]) -> None:
+    """Keep the values that are in use, and the current ones of all other names."""
+    kept = {name for name, entry in _in_use().items() if entry.path == path} - added
+    old = _files.get(path)
+    if old is None or not kept:
+        _files[path] = _File(assignments, assignments)
+    elif added or old.current != assignments:
+        names = {name for name, _ in assignments} | kept
+        gone: _Assignments = [(n, None) for n, _ in old.effective if n not in names]
+        changed = [(n, value) for n, value in assignments if n not in kept]
+        _files[path] = _File(assignments, old.effective + gone + changed)
 
 
 def _in_use() -> Dict[str, _Loaded]:
@@ -195,10 +236,12 @@ def environment_without(names: Iterable[str]) -> Dict[str, str]:
     The .env files of this directory count with the content that migretti loaded.
     """
     directory = os.getcwd()
-    here = {n: entry for n, entry in _in_use().items() if entry.directory == directory}
-    removed = {*names, *here}
+    in_use = _in_use()
+    removed = set(names)
+    removed.update(n for n, entry in in_use.items() if entry.directory == directory)
     environ = {name: value for name, value in os.environ.items() if name not in removed}
-    paths = {entry.path for entry in here.values()}
+    searched = _searched.get(directory, set())
+    paths = {entry.path for entry in in_use.values() if entry.path in searched}
     paths.update(_env_files(directory, within_project=True))
     for path in sorted(paths, key=len, reverse=True):
         if path not in _files:
@@ -211,7 +254,9 @@ def _warn_unreadable(path: str, error: Exception) -> None:
     if path in _warned:
         return
     _warned.add(path)
-    reason = "it is not UTF-8 text"
+    reason = "it contains a NUL character"
+    if isinstance(error, UnicodeError):
+        reason = "it is not UTF-8 text"
     if isinstance(error, OSError):
         reason = error.strerror or type(error).__name__
     logger.warning(

@@ -63,7 +63,7 @@ hooks:
 
 With `MG_DATABASE_URL` set you do not need an `mg.yaml` at all. Percent-encode special characters such as `@`, `/`, `#` or `?` in the password of a URL.
 
-Migretti also reads `.env` files, from the current directory up to the root of the Git repository. Variables that are already set win, then the nearest file. Outside a Git repository the search goes up to the root of the file system. When Migretti runs inside `site-packages` or `dist-packages`, the search ends there.
+Migretti also reads `.env` files, from the current directory up to the root of the Git repository. Variables that are already set win, then the nearest file. Outside a Git repository the search goes up to the root of the file system. When Migretti runs inside `site-packages` or `dist-packages`, the search ends there. With `PYTHON_DOTENV_DISABLED=1` Migretti reads no `.env` file.
 
 If a `.env` file cannot be read, for example because it belongs to another user, the file may name another database. Migretti then continues with a warning only if the environment names the database. This is the case if one of these is set, in the environment or in a nearer `.env` file:
 

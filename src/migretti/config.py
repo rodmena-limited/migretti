@@ -69,12 +69,12 @@ def _warn_replaced_keys(
 
 
 def _open_config(
-    env: Optional[str],
+    env: Optional[str], with_hooks: bool = False
 ) -> Tuple[Dict[str, Any], References, Optional[Dict[str, Any]]]:
     unreadable = load_env_file()
     file_config, references = read_config_file()
     profile = select_profile(file_config, env, os.environ)
-    project = Project(file_config, references, env)
+    project = Project(file_config, references, env, with_hooks)
     for path in unreadable:
         refuse_unreadable_file(path, project)
     refuse_variables_of_other_projects(project)
@@ -136,7 +136,7 @@ def load_config(env: Optional[str] = None) -> Dict[str, Any]:
 
 def load_hooks(env: Optional[str] = None) -> Dict[str, Hook]:
     """Return the hooks of one profile, by name. Profile hooks replace root hooks."""
-    file_config, references, selected = _open_config(env)
+    file_config, references, selected = _open_config(env, with_hooks=True)
     profile = selected or {}
 
     hooks = {**section(file_config, "hooks"), **section(profile, "hooks")}

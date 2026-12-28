@@ -38,6 +38,7 @@ class Project(NamedTuple):
     file_config: Dict[str, Any]
     references: References
     env: Optional[str]
+    with_hooks: bool
 
     def scope(self, environ: Mapping[str, str]) -> Dict[str, Any]:
         """Return the settings that apply with these variables."""
@@ -104,11 +105,12 @@ def _target(project: Project, environ: Mapping[str, str]) -> Target:
         connection.setdefault("port", "5432")
         if "user" in connection:
             connection.setdefault("dbname", connection["user"])
-    hooks = sorted(set(project.references.names(scope.get("hooks"))))
+    hooks = scope.get("hooks") if project.with_hooks else None
+    hook_names = sorted(set(project.references.names(hooks)))
     return Target(
         connection,
         str(bind(scope.get("history_schema") or "", environ)),
-        tuple(environ.get(name) for name in hooks),
+        tuple(environ.get(name) for name in hook_names),
         is_production(project.env or environ.get("MG_ENV")),
         environ.get("MG_LOCK_ID") or str(bind(scope.get("lock_id") or "", environ)),
     )
@@ -205,7 +207,7 @@ def refuse_unreadable_file(path: str, project: Project) -> None:
     if elsewhere:
         environ = environment_without(elsewhere)
     given = {name for name, value in environ.items() if value}
-    file_config, references, env = project
+    references = project.references
     section = database_section(project.scope(environ))
     names = references.names({key: section.get(key) for key in _NAMING_KEYS})
     by_url = "MG_DATABASE_URL" in given
@@ -219,7 +221,7 @@ def refuse_unreadable_file(path: str, project: Project) -> None:
             f"Cannot read {path}, which may name the database of this project. Make the "
             "file readable for this user, or set MG_DATABASE_URL."
         )
-    if env or "MG_ENV" in given:
+    if project.env or "MG_ENV" in given:
         return
 
     def compared(scope: Dict[str, Any]) -> Tuple[str, str]:
@@ -231,10 +233,10 @@ def refuse_unreadable_file(path: str, project: Project) -> None:
         return references.template(str(parts)), references.template(str(schema))
 
     current = compared(project.scope(environ))
-    envs = file_config.get("envs")
+    envs = project.file_config.get("envs")
     for name, profile in envs.items() if isinstance(envs, dict) else ():
         if isinstance(profile, dict):
-            other = {**file_config, "database": None, **profile}
+            other = {**project.file_config, "database": None, **profile}
             if compared(other) != current:
                 raise RuntimeError(
                     f"Cannot read {path}, which may select a profile with MG_ENV. The "

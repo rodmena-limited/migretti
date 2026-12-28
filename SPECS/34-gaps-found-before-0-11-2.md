@@ -66,6 +66,12 @@
   - Why: two runners with different lock ids do not wait for each other. The target of the command is correct.
 - [REQ-35] If a project without a database of its own sets the history or a hook variable itself, then REQ-23 shall apply to these values.
   - Why: the `.env` file of the second project is ignored for names that the first one has set.
+- [REQ-36] While `PYTHON_DOTENV_DISABLED` is set to a true value, migretti shall read no `.env` file.
+  - Why: this is the switch of python-dotenv. 0.11.1 obeys it with a release of python-dotenv that knows it.
+- [REQ-37] When several threads load `.env` files, migretti shall load them one after the other.
+  - Why: without a lock, one thread can take the variables of another project for its own. An independent review found this.
+- [REQ-38] If a `.env` file changes while a program runs, then migretti shall compare a second project with the current content.
+  - Why: a process that starts after the change reads this content. Values in use stay in the environment (REQ-32).
 
 ## SYNTHESIS
 
@@ -135,3 +141,6 @@
 - [ ] REQ-33: not verified yet
 - [ ] REQ-34: not verified yet
 - [ ] REQ-35: not verified yet
+- [ ] REQ-36: not verified yet
+- [ ] REQ-37: not verified yet
+- [ ] REQ-38: not verified yet
