@@ -10,7 +10,7 @@ from multiprocessing import get_context
 from _harness import run
 from psycopg.conninfo import conninfo_to_dict
 
-from migretti.config import load_config
+from migretti.config import load_config, load_hooks
 
 PAIRS = int(os.environ.get("AUDIT_PAIRS", "2000"))
 CHOICES = {
@@ -20,6 +20,7 @@ CHOICES = {
     "MG_DB_PORT": ["5432", "2222"],
     "PGPORT": ["5432", "2222"],
     "PG_POOL_SIZE": ["5", "9"],
+    "PYTHON_DOTENV_DISABLED": ["", "0", "0", "1"],
 }
 OTHER_VARIABLES = ["MG_DB_HOST", "MG_DB_NAME", "MG_DB_USER", "PGHOST", "PGDATABASE", "V1", "V2", "V3"]
 REFERENCES = ["${V1}", "${V2}", "${MG_DATABASE_URL}", "${MG_ENV}", "${MG_DB_HOST}", "${PGDATABASE}", "${PGPORT}"]
@@ -48,8 +49,15 @@ def level(r):
     if r.random() < 0.15:
         result["lock_id"] = r.choice([5, 7, "${MG_LOCK_ID}"])
     if r.random() < 0.3:
-        result["hooks"] = {"pre_apply": f"echo {r.choice(REFERENCES)}"}
+        result["hooks"] = {"pre_apply": r.choice(["echo one", "echo two", "", f"echo {r.choice(REFERENCES)}"])}
     return result
+
+
+def hooks(profile):
+    try:
+        return {name: str(hook) for name, hook in load_hooks(profile).items()}
+    except RuntimeError as e:
+        return str(e)
 
 
 def describe(profile):
@@ -69,6 +77,7 @@ def describe(profile):
         "target": {**target, "port": target["port"] or "5432", "dbname": target["dbname"] or target["user"]},
         "history": config.get("history_schema"),
         "production": name == "production",
+        "hooks": hooks(profile),
     }
 
 
@@ -123,13 +132,19 @@ def compare(seed):
     named = alone["named"]
 
     def same(result):
+        if result.get("target") != alone["target"]:
+            return False
+        fails_alone = isinstance(alone["hooks"], str) and not isinstance(result["hooks"], str)
         return (
-            result.get("target") == alone["target"]
+            (fails_alone or result["hooks"] == alone["hooks"])
             and result["history"] == alone["history"]
             and (result["production"] or not alone["production"])
         )
 
-    if "was loaded from" in together.get("error", ""):
+    stop = "was loaded from" in str(together.get("error", together.get("hooks")))
+    if stop and "target" in unchecked and isinstance(alone["hooks"], str) and same(unchecked):
+        return "stop, the hook cannot run in a new process"
+    if stop:
         return f"stop without need, seed {seed}" if same(unchecked) else "stop"
     if "error" in together:
         return "other error"

@@ -8,7 +8,7 @@ import select
 import stat
 import threading
 import time
-from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -18,6 +18,7 @@ logger = get_logger()
 
 PIPE_TIMEOUT_SECONDS = 10
 _PACKAGE_DIRECTORIES = ("site-packages", "dist-packages")
+_SWITCH = "PYTHON_DOTENV_DISABLED"
 _REFERENCE = re.compile(r"\$\{([^}:]*)(?::-([^}]*))?\}")
 
 
@@ -159,9 +160,10 @@ def _stored(name: str) -> Optional[object]:
         return None
 
 
-def _is_disabled() -> bool:
+def _is_disabled(environ: Mapping[str, str]) -> bool:
     """True if python-dotenv loads nothing. Releases before 1.2.0 have no switch."""
-    if not os.environ.get("PYTHON_DOTENV_DISABLED"):
+    value = environ.get(_SWITCH)
+    if not value or value != os.environ.get(_SWITCH):
         return False
     return load_dotenv(stream=io.StringIO("MIGRETTI")) is False
 
@@ -180,7 +182,7 @@ def load_env_file() -> List[str]:
         _searched.setdefault(directory, set()).update(paths)
         unreadable = []
         for path in paths:
-            if _is_disabled():
+            if _is_disabled(os.environ) and _SWITCH not in loaded_elsewhere():
                 break
             before = set(os.environ)
             try:
@@ -248,7 +250,7 @@ def environment_without(names: Iterable[str]) -> Dict[str, str]:
     paths = {entry.path for entry in in_use.values() if entry.path in searched}
     paths.update(_env_files(directory, within_project=True))
     for path in sorted(paths, key=len, reverse=True):
-        if path not in _files:
+        if path not in _files or _is_disabled(environ):
             break
         environ.update(_own_values(path, environ))
     return environ

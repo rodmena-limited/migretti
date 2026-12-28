@@ -41,7 +41,7 @@
 - [REQ-22] When migretti resets the session after a migration, migretti shall restore the role and the settings that the session had before this migration.
   - Why: a pooler in session mode applies the settings of the connection string with `SET`, and `RESET ALL` removed them. The second migration then ran in another schema.
 - [REQ-23] If variables from another directory give a project with its own database another target than a new process has, then migretti shall raise an error.
-  - Why: the target is the server, the database, the role, the history and the variables in hooks. The error names the variables and their files.
+  - Why: the target is the server, the database, the role, the history and the hooks with their variables. The error names the variables and their files.
   - Why: the second project in one process used the database of the first one. A first version exchanged the variables instead. A review showed that this moved migrations to another database in three cases.
 - [REQ-24] If the new directory names no database, then migretti shall use the variables that are already loaded.
   - Why: a package that contains its own migrations changes to its directory and expects the database of the program.
@@ -64,7 +64,7 @@
   - Why: this includes a project that names no database but selects a production profile in its own `.env` file.
 - [REQ-34] If variables from another directory change only the lock id of a project with its own database, then migretti shall log a warning.
   - Why: two runners with different lock ids do not wait for each other. The target of the command is correct.
-- [REQ-35] If a project without a database of its own sets the history or a hook variable itself, then REQ-23 shall apply to these values.
+- [REQ-35] If a project without a database of its own sets the history, a hook or its variable itself, then REQ-23 shall apply to these values.
   - Why: the `.env` file of the second project is ignored for names that the first one has set.
 - [REQ-36] While `PYTHON_DOTENV_DISABLED` switches the installed python-dotenv off, migretti shall read no `.env` file.
   - Why: 0.11.1 behaves like this. Releases of python-dotenv before 1.2.0 do not know the switch, and migretti reads the file with them.
@@ -74,6 +74,8 @@
   - Why: a set variable keeps its value (REQ-32). A new process reads the new content.
 - [REQ-39] If only a reference in `mg.yaml` needs a variable from another directory, then migretti shall use this variable only for references.
   - Why: a hook that mentions `MG_DATABASE_URL` or `MG_ENV` made the check accept the database of the first project. An independent review found this.
+- [REQ-40] If the `.env` file of another project sets `PYTHON_DOTENV_DISABLED`, then migretti shall apply REQ-23 with the unread `.env` file of this project.
+  - Why: python-dotenv then loads nothing, and the second project used the database of the first one without a message. An independent review found this.
 
 ## SYNTHESIS
 
@@ -147,3 +149,4 @@
 - [ ] REQ-37: not verified yet
 - [ ] REQ-38: not verified yet
 - [ ] REQ-39: not verified yet
+- [ ] REQ-40: not verified yet

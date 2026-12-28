@@ -18,7 +18,7 @@ from migretti.environment import load_env_file, loaded_elsewhere
 def project(tmp_path, monkeypatch):
     saved = dict(os.environ)
     for name in list(os.environ):
-        if name.startswith(("MG_", "PG")):
+        if name.startswith(("MG_", "PG", "PYTHON_DOTENV")):
             del os.environ[name]
     (tmp_path / ".git").mkdir()
     (tmp_path / "inner").mkdir()
@@ -86,7 +86,7 @@ def test_switched_off_search_does_not_name_a_file(project, monkeypatch, caplog):
     package = project / ".venv/lib/python3/site-packages/migretti"
     package.mkdir(parents=True)
     monkeypatch.setattr(environment, "__file__", str(package / "environment.py"))
-    monkeypatch.setattr(environment, "_is_disabled", lambda: True)
+    monkeypatch.setattr(environment, "_is_disabled", lambda environ: True)
     (project / ".env").write_text("MG_DB_HOST=h1\n")
     assert load_env_file() == []
     assert caplog.text == ""
@@ -267,3 +267,72 @@ def test_order_of_repeated_names_counts(project):
     (project / "inner/.env").write_text("V=h2\nMG_DB_HOST=${V}\nV=h1\n")
     with pytest.raises(RuntimeError, match="in another directory"):
         load_config()
+
+
+def two_projects(project, first, second, config):
+    for name, content in (("first", first), ("second", second)):
+        (project / name / ".git").mkdir(parents=True)
+        (project / name / ".env").write_text(content)
+    (project / "second/mg.yaml").write_text(config)
+    os.chdir(project / "first")
+    load_env_file()
+    os.chdir(project / "second")
+
+
+@pytest.mark.parametrize(
+    "default, dev, stops",
+    [
+        ("echo one", "echo two", True),
+        ("echo one", "echo one", False),
+        ("null", "''", False),
+        ('"echo ${SHELL}"', '"echo ${SHELL}"', False),
+    ],
+)
+def test_other_hook_command_stops_the_command_with_hooks(project, default, dev, stops):
+    os.environ["SHELL"] = "/bin/sh"
+    config = f"hooks: {{pre_apply: {default}}}\nenvs: {{dev: {{hooks: {{pre_apply: {dev}}}}}}}\n"
+    two_projects(project, "MG_ENV=dev\n", "MG_DATABASE_URL=postgresql://u@h/b\n", config)
+    assert conninfo() == "postgresql://u@h/b"
+    if stops:
+        with pytest.raises(RuntimeError, match="^MG_ENV was loaded from"):
+            load_hooks()
+    else:
+        load_hooks()
+
+
+@pytest.mark.parametrize("first", ["", "MG_DATABASE_URL=postgresql://u@h/a\n"])
+@pytest.mark.parametrize("config", ["", "database: {host: h, dbname: c}\n"])
+def test_switch_of_another_project(project, first, config):
+    two_projects(
+        project,
+        f"PYTHON_DOTENV_DISABLED=1\n{first}",
+        "MG_DATABASE_URL=postgresql://u@h/b\n",
+        config,
+    )
+    if environment._is_disabled(os.environ):
+        with pytest.raises(RuntimeError, match="in another directory"):
+            load_config()
+        os.environ.pop("MG_DATABASE_URL", None)
+        with pytest.raises(RuntimeError, match="^PYTHON_DOTENV_DISABLED was loaded from"):
+            load_config()
+        del os.environ["PYTHON_DOTENV_DISABLED"]
+        assert conninfo() == "postgresql://u@h/b"
+    elif first:
+        with pytest.raises(RuntimeError, match="^MG_DATABASE_URL was loaded from"):
+            load_config()
+    else:
+        assert conninfo() == "postgresql://u@h/b"
+
+
+def test_switch_in_a_nearer_file_hides_the_farther_one(project):
+    (project / ".env").write_text("MG_DATABASE_URL=postgresql://u@h/a\n")
+    load_config()
+    (project / "inner/.env").write_text("PYTHON_DOTENV_DISABLED=1\n")
+    (project / "inner/mg.yaml").write_text("database: {host: h, dbname: b}\n")
+    os.chdir(project / "inner")
+    load_env_file()
+    if environment._is_disabled(os.environ):
+        with pytest.raises(RuntimeError, match="in another directory"):
+            load_config()
+    else:
+        assert conninfo() == "postgresql://u@h/a"

@@ -60,7 +60,7 @@ class Project(NamedTuple):
 class Target(NamedTuple):
     connection: Dict[str, str]
     history_schema: str
-    hook_variables: Tuple[Optional[str], ...]
+    hooks: Tuple[Tuple[str, str, str], ...]
     production: bool
     lock_id: str
 
@@ -94,6 +94,15 @@ def _names_database(database: Dict[str, Any], environ: Mapping[str, str]) -> boo
     return any(connection.get(key) for key in _NAMING_KEYS)
 
 
+def _hook(
+    project: Project, name: Any, command: Any, values: Mapping[str, str]
+) -> Tuple[str, str, str]:
+    """Return the name of a hook, its command and the values of its variables."""
+    text = str(command)
+    variables = [values.get(variable) for variable in project.references.names(text)]
+    return str(name), project.references.template(text), str(variables)
+
+
 def _target(
     project: Project,
     environ: Mapping[str, str],
@@ -114,11 +123,11 @@ def _target(
         if "user" in connection:
             connection.setdefault("dbname", connection["user"])
     hooks = scope.get("hooks") if project.with_hooks else None
-    hook_names = sorted(set(project.references.names(hooks)))
+    commands = hooks.items() if isinstance(hooks, dict) else ()
     return Target(
         connection,
         str(bind(scope.get("history_schema") or "", known)),
-        tuple(known.get(name) for name in hook_names),
+        tuple(sorted(_hook(project, name, text, known) for name, text in commands if text)),
         is_production(project.env or environ.get("MG_ENV")),
         environ.get("MG_LOCK_ID") or str(bind(scope.get("lock_id") or "", known)),
     )

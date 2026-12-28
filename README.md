@@ -324,11 +324,13 @@ The functions read `mg.yaml` and `migrations/` in the current directory and rais
 
 The functions read `.env` files each time they load the configuration. If your program must not use the profile of the surrounding project, set `MG_ENV=default`. Removing `MG_ENV` is not enough, because a `.env` file can set it again.
 
-The variables from a `.env` file stay in `os.environ` after the call. If a program then changes to the directory of another project, Migretti works out which database, role and history this project would use in a process of its own. It stops if these variables lead to another place, if they change a variable in a hook, or if they remove the question for a production profile. Run each project in a process of its own, or remove the variables before the next call.
+The variables from a `.env` file stay in `os.environ` after the call. If a program then changes to the directory of another project, Migretti works out which database, role and history this project would use in a process of its own. It stops if these variables lead to another place, if they change a hook, or if they remove the question for a production profile. Run each project in a process of its own, or remove the variables before the next call.
 
 If the new directory names no database, Migretti uses the variables that are already loaded. An `mg.yaml` as `mg init` creates it names a database, `my_database` on `localhost`. Delete its `database` section in a package that should use the database of the program.
 
 The check covers the variables that Migretti itself has loaded. If your program loads the `.env` files, or if a test tool such as `monkeypatch` restores `os.environ`, Migretti takes the values as given by the caller and does not stop.
+
+Migretti does not compare the other variables of the first project, for example `PGSSLMODE` or a variable that only a script in a hook reads. They also apply to the second project.
 
 Other programs import the names below. They stay, and so do their parameters:
 
