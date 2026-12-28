@@ -6,7 +6,7 @@ import os
 import select
 import stat
 import time
-from typing import Dict, List, NamedTuple, Optional, Set
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -16,18 +16,15 @@ logger = get_logger()
 
 PIPE_TIMEOUT_SECONDS = 10
 _PACKAGE_DIRECTORIES = ("site-packages", "dist-packages")
-_DATABASE_PREFIX = ("MG_DATABASE_URL", "MG_DB_")
 
 
 class _Loaded(NamedTuple):
     stored: object
-    value: str
     path: str
+    directory: str
 
 
-_paths: List[str] = []
 _loaded: Dict[str, _Loaded] = {}
-_set_aside: Dict[str, _Loaded] = {}
 _pipes: Dict[str, str] = {}
 _failed_pipes: Dict[str, Exception] = {}
 _warned: Set[str] = set()
@@ -89,10 +86,10 @@ def _read_pipe(path: str) -> str:
         os.close(descriptor)
 
 
-def _load(path: str) -> None:
+def _content(path: str) -> Union[str, io.StringIO]:
+    """Return what python-dotenv can read: the path, or the text of a named pipe."""
     if not stat.S_ISFIFO(os.stat(path).st_mode):
-        load_dotenv(path)
-        return
+        return path
     if path in _failed_pipes:
         raise _failed_pipes[path]
     if path not in _pipes:
@@ -101,7 +98,22 @@ def _load(path: str) -> None:
         except (OSError, ValueError) as e:
             _failed_pipes[path] = e
             raise
-    load_dotenv(stream=io.StringIO(_pipes[path]))
+    return io.StringIO(_pipes[path])
+
+
+def _load(path: str) -> None:
+    content = _content(path)
+    if isinstance(content, str):
+        load_dotenv(content)
+    else:
+        load_dotenv(stream=content)
+
+
+def _values(path: str) -> Dict[str, Optional[str]]:
+    content = _content(path)
+    if isinstance(content, str):
+        return dotenv_values(content)
+    return dotenv_values(stream=content)
 
 
 def _stored(name: str) -> Optional[object]:
@@ -113,44 +125,16 @@ def _stored(name: str) -> Optional[object]:
         return None
 
 
-def _keep(name: str, path: str) -> None:
-    stored = _stored(name)
-    if stored is not None:
-        _loaded[name] = _Loaded(stored, os.environ[name], path)
-
-
-def _take_back() -> Dict[str, _Loaded]:
-    """Remove the variables from os.environ that still have the value from a file."""
-    taken = {}
-    for name, entry in _loaded.items():
-        if name in os.environ and _stored(name) is entry.stored:
-            taken[name] = entry
-            del os.environ[name]
-    _loaded.clear()
-    return taken
-
-
-def _put_back(name: str, entry: _Loaded) -> None:
-    os.environ[name] = entry.value
-    _keep(name, entry.path)
-
-
 def load_env_file() -> List[str]:
     """Load the .env files from the current directory up to the repository root.
 
     The search does not leave a site-packages or dist-packages directory.
-    Variables that are set already win, then the nearest file. After a change of the
-    directory, MG_ variables from files outside the new search are removed again.
+    Variables that are set already win, then the nearest file.
     Returns the file that cannot be read, if there is one. The files after it are not
     loaded.
     """
-    paths = _env_files(os.getcwd(), within_project=True)
-    earlier: Dict[str, _Loaded] = {}
-    if paths != _paths:
-        earlier = _take_back()
-        _set_aside.clear()
-        _paths[:] = paths
-
+    directory = os.getcwd()
+    paths = _env_files(directory, within_project=True)
     unreadable = []
     for path in paths:
         before = set(os.environ)
@@ -161,36 +145,44 @@ def load_env_file() -> List[str]:
             _warn_unreadable(path, e)
             break
         for name in set(os.environ) - before:
-            _keep(name, path)
-
-    for name, entry in earlier.items():
-        if name in os.environ:
-            continue
-        if name.startswith("MG_"):
-            _set_aside[name] = entry
-        else:
-            _put_back(name, entry)
+            _loaded[name] = _Loaded(_stored(name), path, directory)
     _warn_ignored_file(paths)
     return unreadable
 
 
-def restore_database_variables() -> None:
-    """Use the database of an earlier directory. For projects that name none."""
-    names = [name for name in _set_aside if name.startswith(_DATABASE_PREFIX)]
-    for name in names:
-        entry = _set_aside.pop(name)
-        logger.warning(
-            f"This directory names no database. {name} from {entry.path} is used."
-        )
-        _put_back(name, entry)
+def variables_of_other_projects() -> Tuple[Dict[str, str], Set[str]]:
+    """Compare the environment with the .env files of the current directory.
 
-
-def variable_of_another_directory(name: str) -> Optional[str]:
-    """Return the .env file outside the present search that set the variable."""
-    entry = _loaded.get(name)
-    if entry is None or entry.path in _paths or _stored(name) is not entry.stored:
-        return None
-    return entry.path
+    Returns two results. The first one contains each variable that migretti loaded in
+    another directory and that has another value here or none, with the path of its file.
+    The second one contains the names that the .env files of this directory set. Both are
+    empty as long as the directory does not change.
+    """
+    directory = os.getcwd()
+    earlier = {
+        name: entry.path
+        for name, entry in _loaded.items()
+        if entry.directory != directory
+        and entry.stored is not None
+        and _stored(name) is entry.stored
+    }
+    if not earlier:
+        return {}, set()
+    here: Dict[str, str] = {}
+    for path in _env_files(directory, within_project=True):
+        try:
+            values = _values(path)
+        except (OSError, ValueError):
+            break
+        for name, value in values.items():
+            if value is not None:
+                here.setdefault(name, value)
+    foreign = {
+        name: path
+        for name, path in earlier.items()
+        if here.get(name) != os.environ.get(name)
+    }
+    return foreign, set(here)
 
 
 def _warn_unreadable(path: str, error: Exception) -> None:

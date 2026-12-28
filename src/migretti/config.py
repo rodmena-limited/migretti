@@ -6,11 +6,7 @@ import uuid
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import yaml
-from migretti.environment import (
-    load_env_file,
-    restore_database_variables,
-    variable_of_another_directory,
-)
+from migretti.environment import load_env_file, variables_of_other_projects
 from migretti.logging_setup import get_logger
 
 logger = get_logger()
@@ -26,6 +22,7 @@ _DB_VARIABLES = {
     "MG_DB_PASSWORD": "password",
     "MG_DB_NAME": "dbname",
 }
+_TARGET_KEYS = ("conninfo", "host", "dbname")
 _INT64 = range(-(2**63), 2**63)
 
 _warned_overrides: Set[Tuple[str, str]] = set()
@@ -77,13 +74,6 @@ class _References:
         name = self._names[match.group()]
         if name is None:
             return "${"
-        origin = variable_of_another_directory(name)
-        if origin and (name, origin) not in _warned_overrides:
-            logger.warning(
-                f"{name}, which {CONFIG_FILENAME} refers to, comes from {origin}. "
-                "This file belongs to another directory."
-            )
-            _warned_overrides.add((name, origin))
         value = os.environ.get(name)
         if value is None:
             raise RuntimeError(
@@ -190,45 +180,94 @@ def _warn_replaced_keys(
         _warned_overrides.add(("database", name))
 
 
-def _names_database(source: Dict[str, Any], references: _References) -> bool:
-    """True if the environment, and not only a literal value, names the database."""
-    if os.getenv("MG_DATABASE_URL"):
-        return True
-    if os.getenv("MG_DB_HOST") and os.getenv("MG_DB_NAME"):
-        return True
-    section = source.get("database")
+def _section_references(config: Any, references: _References, *keys: str) -> List[str]:
+    """Return the variables that the database section of a profile refers to."""
+    section = config.get("database") if isinstance(config, dict) else None
     if not isinstance(section, dict):
-        return False
-    names = references.names([section.get(k) for k in ("conninfo", "host", "dbname")])
-    return bool(names) and all(name in os.environ for name in names)
+        return []
+    return references.names([section.get(key) for key in keys or section])
 
 
-def _refuse_doubt(
-    unreadable: List[str],
+def _names_database(
+    source: Dict[str, Any], references: _References, given: Set[str]
+) -> bool:
+    """True if the given variables, and not only a literal value, name the database."""
+    if "MG_DATABASE_URL" in given or {"MG_DB_HOST", "MG_DB_NAME"} <= given:
+        return True
+    names = _section_references(source, references, *_TARGET_KEYS)
+    return bool(names) and given.issuperset(names)
+
+
+def _refuse_unreadable_file(
+    path: str,
     file_config: Dict[str, Any],
     source: Dict[str, Any],
     references: _References,
+    given: Set[str],
     env: Optional[str],
 ) -> None:
-    """Stop if the content of an unreadable .env file could change the target."""
-    if not unreadable:
-        return
-    path = ", ".join(unreadable)
-    if not _names_database(source, references):
+    """Stop if a .env file that cannot be read may name the database or the history."""
+    if not _names_database(source, references, given):
         raise RuntimeError(
             f"Cannot read {path}, which may name the database of this project. Make the "
             "file readable for this user, or set MG_DATABASE_URL."
         )
+    if env or "MG_ENV" in given:
+        return
     envs = file_config.get("envs")
-    profiles = envs.values() if isinstance(envs, dict) else ()
-    if not (env or os.getenv("MG_ENV")) and any(
-        isinstance(profile, dict) and "history_schema" in profile for profile in profiles
-    ):
+    used = set(_section_references(source, references, *_TARGET_KEYS))
+    for name, profile in envs.items() if isinstance(envs, dict) else ():
+        if not isinstance(profile, dict):
+            continue
+        names = set(_section_references(profile, references, *_TARGET_KEYS))
+        other = names and names != used and names <= given
+        if "history_schema" in profile or (other and "MG_DATABASE_URL" not in given):
+            raise RuntimeError(
+                f"Cannot read {path}, which may select a profile with MG_ENV. The profile "
+                f"'{name}' in {CONFIG_FILENAME} has another history or database. Set "
+                "MG_ENV or pass --env. The value 'default' selects no profile."
+            )
+
+
+def _refuse_variables_of_other_projects(
+    foreign: Dict[str, str],
+    here: Set[str],
+    file_config: Dict[str, Any],
+    source: Dict[str, Any],
+    references: _References,
+    given: Set[str],
+) -> None:
+    """Stop if a .env file of another directory decides about the database.
+
+    A directory that names no database uses the variables that are already loaded.
+    """
+    if "MG_DATABASE_URL" in given:
+        return
+    used = {"MG_DATABASE_URL", "MG_ENV", "MG_LOCK_ID", *_DB_VARIABLES}
+    used.update(_section_references(source, references))
+    names = sorted(n for n in foreign if n in used or n.startswith("PG"))
+    if not names:
+        return
+    own = bool(here & {"MG_DATABASE_URL", *_DB_VARIABLES})
+    for config in (file_config, source):
+        section = config.get("database")
+        if isinstance(section, dict) and any(section.get(k) for k in _TARGET_KEYS):
+            own = own or all(
+                name in here or (name in os.environ and name not in foreign)
+                for name in _section_references(config, references)
+            )
+    origin = ", ".join(sorted({foreign[name] for name in names}))
+    if own:
         raise RuntimeError(
-            f"Cannot read {path}, which may select a profile with MG_ENV, and a profile in "
-            f"{CONFIG_FILENAME} has a history_schema of its own. Set MG_ENV or pass --env. "
-            "The value 'default' selects no profile."
+            f"{', '.join(names)} was loaded from {origin} in another directory, but this "
+            "directory names a database of its own. Run each project in a process of its "
+            "own, or remove these variables from os.environ before the call."
         )
+    if ("project", os.getcwd()) not in _warned_overrides:
+        logger.info(
+            f"This directory names no database. {', '.join(names)} from {origin} is used."
+        )
+        _warned_overrides.add(("project", os.getcwd()))
 
 
 def _open_config(
@@ -238,13 +277,14 @@ def _open_config(
     file_config, references = _read_config_file()
     profile = _select_profile(file_config, env)
     source = file_config if profile is None else profile
-    if not (
-        os.getenv("MG_DATABASE_URL")
-        or any(os.getenv(variable) for variable in _DB_VARIABLES)
-        or source.get("database")
-    ):
-        restore_database_variables()
-    _refuse_doubt(unreadable, file_config, source, references, env)
+    foreign, here = variables_of_other_projects()
+    given = {name for name in os.environ if name not in foreign and os.environ[name]}
+    for path in unreadable:
+        _refuse_unreadable_file(path, file_config, source, references, given, env)
+    if foreign:
+        _refuse_variables_of_other_projects(
+            foreign, here, file_config, source, references, given
+        )
     return file_config, references, profile
 
 

@@ -71,7 +71,7 @@ If a `.env` file cannot be read, for example because it belongs to another user,
 - `MG_DB_HOST` and `MG_DB_NAME`
 - the variables that `conninfo`, `host` or `dbname` in `mg.yaml` refer to
 
-In all other cases, also if `mg.yaml` contains a fixed connection string, Migretti stops and names the file. It also stops if neither `--env` nor `MG_ENV` is given and a profile has its own `history_schema`, because the file may select this profile.
+In all other cases, also if `mg.yaml` contains a fixed connection string, Migretti stops and names the file. It also stops if neither `--env` nor `MG_ENV` is given and the file may select a profile with another target. Such a profile has its own `history_schema`, or its `database` section refers to other variables that are all set.
 
 A `.env` file can be a named pipe, as some password managers create it. Migretti reads it once and waits up to 10 seconds for its content.
 
@@ -322,7 +322,7 @@ The functions read `mg.yaml` and `migrations/` in the current directory and rais
 
 The functions read `.env` files each time they load the configuration. If your program must not use the profile of the surrounding project, set `MG_ENV=default`. Removing `MG_ENV` is not enough, because a `.env` file can set it again.
 
-If a program changes to the directory of another project between two calls, Migretti reads the `.env` files of the new directory and removes the `MG_` variables that came from the old one. If the new project names no database at all, Migretti uses the one from before and logs a warning.
+The variables from a `.env` file stay in `os.environ` after the call. If a program then changes to the directory of a project that names its own database, Migretti stops when one of these variables would decide where the migrations run. Run each project in a process of its own, or remove the variable before the next call. If the new directory names no database, Migretti uses the one that is already loaded.
 
 Other programs import the names below. They stay, and so do their parameters:
 
@@ -360,6 +360,7 @@ Check these points before you upgrade:
 - **sqlparse.** Migretti no longer installs `sqlparse`. If your own code imports it, add it to the dependencies of your project.
 - **`.env`.** Migretti no longer reads a `.env` file outside your repository. Earlier releases looked above the directory where the package is installed. If such a file contains `MG_` variables, Migretti names it in a warning. The `.env` files of your own repository are now always read, so check whether one of them sets `MG_DATABASE_URL`, because that variable wins over `mg.yaml`. If one of them cannot be read and the environment does not name the database, Migretti stops, even if `mg.yaml` contains a fixed connection string. Releases before 0.11.0 often ignored such a file. In 0.11.0 and 0.11.1 it stopped every command.
 - **Transaction commands.** A migration or seed with `COMMIT`, `ROLLBACK` or `PREPARE TRANSACTION` inside is refused. Earlier releases ran it and could leave it half applied. Savepoints still work. This concerns migrations that you still have to apply, the files from which you build a new database, and the `down` SQL of a rollback.
+- **`history_schema`.** If the schema does not exist and another schema contains the history of the same migrations, 0.11.2 stops. Earlier releases created the schema and ran everything again. For a new tenant, create the schema first or name it in the `search_path`.
 - **Session settings.** A `SET` in one migration no longer affects the ones after it. If your migrations rely on that, a new database will differ from your existing ones. Put the `SET` into the files that need it, or into the connection string.
 - **Markers.** A misspelled `-- migrate:` line is an error, and so is a second `up` or `down` marker after a section that contains SQL. Earlier releases ignored both. A repeated marker after an empty section is accepted from 0.11.1 on.
 - **NUL characters.** SQL that contains a NUL character is refused. Earlier releases ran only the part before it and recorded the whole migration as applied.

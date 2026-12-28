@@ -1,6 +1,6 @@
 """Execution of migration SQL together with its history record."""
 
-from typing import Any, Callable, Dict, List, NamedTuple, Sequence, Tuple
+from typing import Any, Callable, List, NamedTuple, Sequence, Set, Tuple
 
 import psycopg
 from psycopg.errors import ActiveSqlTransaction, UnsafeNewEnumValueUsage
@@ -23,6 +23,8 @@ DOWN = "down"
 
 _RESET_SESSION = "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL"
 
+_warned: Set[str] = set()
+
 
 class _Session(NamedTuple):
     """Settings that a RESET would lose, because a SET command made them.
@@ -30,48 +32,69 @@ class _Session(NamedTuple):
     A pooler in session mode applies the settings of a connection string with SET.
     """
 
-    settings: Dict[str, str]
-    authorization: str
+    settings: List[Tuple[str, str]]
+    user: str
     role: str
 
     @classmethod
     def read(cls, conn: psycopg.Connection[Any]) -> "_Session":
-        rows = conn.execute(
-            """
-            SELECT name, setting FROM pg_catalog.pg_settings
-            WHERE source = 'session' AND context IN ('user', 'superuser')
-              AND name NOT IN ('transaction_deferrable', 'transaction_isolation',
-                               'transaction_read_only')
-            """
-        ).fetchall()
-        row = conn.execute(
-            "SELECT session_user::text, pg_catalog.current_setting('role')"
-        ).fetchone()
-        return cls(dict(rows), *(row or ("", "none")))
+        """Read the state. Call it before the transaction of a migration starts."""
+        settings: List[Tuple[str, str]] = []
+        try:
+            settings = conn.execute(
+                """
+                SELECT name, pg_catalog.current_setting(name)
+                FROM pg_catalog.pg_settings
+                WHERE source = 'session' AND context IN ('user', 'superuser')
+                  AND name NOT IN ('transaction_deferrable', 'transaction_isolation',
+                                   'transaction_read_only')
+                ORDER BY name <> 'client_encoding', name
+                """
+            ).fetchall()
+        except psycopg.Error as e:
+            if conn.broken:
+                raise
+            _warn_once(
+                f"Cannot read the settings of this session: {e}. Settings that a pooler "
+                "makes with SET are lost after the first migration."
+            )
+        return cls(settings, *_user_and_role(conn))
 
     def restore(self, conn: psycopg.Connection[Any]) -> None:
         conn.execute(_RESET_SESSION)
-        encoding = self.settings.get("client_encoding")
-        if encoding is not None:
-            _set(conn, "client_encoding", encoding)
-        current = conn.execute(
-            "SELECT name, setting FROM pg_catalog.pg_settings WHERE name = ANY(%s)",
-            (list(self.settings),),
-        ).fetchall()
-        for name, value in self.settings.items():
-            if (name, value) not in current:
-                _set(conn, name, value)
-        for name, value in (
-            ("session_authorization", self.authorization),
-            ("role", self.role),
-        ):
+        for name, value in self.settings:
+            _restore_setting(conn, name, value)
+        if _user_and_role(conn) != (self.user, self.role):
+            _restore_setting(conn, "session_authorization", self.user)
+            _restore_setting(conn, "role", self.role)
+
+
+def _user_and_role(conn: psycopg.Connection[Any]) -> Tuple[str, str]:
+    row = conn.execute(
+        "SELECT session_user::text, pg_catalog.current_setting('role')"
+    ).fetchone()
+    return row if row else ("", "none")
+
+
+def _restore_setting(conn: psycopg.Connection[Any], name: str, value: str) -> None:
+    try:
+        with conn.transaction():
             row = conn.execute("SELECT pg_catalog.current_setting(%s)", (name,)).fetchone()
-            if row and row[0] != value:
-                _set(conn, name, value)
+            if row != (value,):
+                conn.execute("SELECT pg_catalog.set_config(%s, %s, false)", (name, value))
+    except psycopg.Error as e:
+        if conn.broken:
+            raise
+        _warn_once(
+            f"The setting {name} of this session was '{value}' before the migration and "
+            f"cannot be restored: {e}"
+        )
 
 
-def _set(conn: psycopg.Connection[Any], name: str, value: str) -> None:
-    conn.execute("SELECT pg_catalog.set_config(%s, %s, false)", (name, value))
+def _warn_once(message: str) -> None:
+    if message not in _warned:
+        logger.warning(message)
+        _warned.add(message)
 
 
 def section_script(migration: Migration, direction: str) -> str:
@@ -84,8 +107,9 @@ def section_script(migration: Migration, direction: str) -> str:
     return transactional_script(script, label)
 
 
-def _execute_in_transaction(conn: psycopg.Connection[Any], script: str) -> None:
-    session = _Session.read(conn)
+def _execute_in_transaction(
+    conn: psycopg.Connection[Any], script: str, session: _Session
+) -> None:
     if has_statements(script):
         conn.execute(script)
     if conn.info.transaction_status != TransactionStatus.INTRANS:
@@ -146,8 +170,9 @@ def apply_one(history: History, migration: Migration, script: str) -> None:
         history.insert(migration, RUNNING)
         _run_marked(history, migration.id, script, finish)
         return
+    session = _Session.read(history.conn)
     with history.conn.transaction():
-        _execute_in_transaction(history.conn, script)
+        _execute_in_transaction(history.conn, script, session)
         history.insert(migration, APPLIED)
         history.log(migration.id, migration.name, "UP", migration.checksum)
 
@@ -161,14 +186,16 @@ def roll_back_one(history: History, migration: Migration, script: str) -> None:
         history.set_status(migration.id, ROLLING_BACK)
         _run_marked(history, migration.id, script, finish)
         return
+    session = _Session.read(history.conn)
     with history.conn.transaction():
-        _execute_in_transaction(history.conn, script)
+        _execute_in_transaction(history.conn, script, session)
         finish()
 
 
 def run_seed(conn: psycopg.Connection[Any], script: str) -> None:
+    session = _Session.read(conn)
     with conn.transaction():
-        _execute_in_transaction(conn, script)
+        _execute_in_transaction(conn, script, session)
 
 
 def _check_deferred_constraints(conn: psycopg.Connection[Any]) -> None:
@@ -197,6 +224,7 @@ def dry_run(
 ) -> None:
     """Run all scripts and history changes in one transaction, then roll it back."""
     skipped: List[str] = []
+    session = _Session.read(conn)
     with conn.transaction(force_rollback=True):
         history = open_history()
         for migration, script in plans:
@@ -209,7 +237,7 @@ def dry_run(
                 skipped.append(migration.id)
                 continue
             try:
-                _execute_in_transaction(conn, script)
+                _execute_in_transaction(conn, script, session)
                 _check_deferred_constraints(conn)
                 if direction == UP:
                     history.insert(migration, APPLIED)

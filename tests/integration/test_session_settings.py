@@ -1,10 +1,11 @@
 import os
 import uuid
+from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
 import pytest
 
-from migretti import core, db
+from migretti import core, db, runner
 from migretti.runner import _Session
 
 TEST_DB_URL = os.environ.get(
@@ -22,6 +23,7 @@ def db_url():
 def pooled(monkeypatch):
     """Connections on which SET commands ran first, as behind a session pooler."""
     commands = []
+    monkeypatch.setattr(runner, "_warned", set())
     original = db.get_connection
 
     def get_connection(env=None):
@@ -40,6 +42,65 @@ def _migration(tmp_path, number, up, header=""):
     (folder / f"000{number}_m.sql").write_text(
         f"{header}-- migrate: up\n{up}\n-- migrate: down\nSELECT 1;\n"
     )
+
+
+@pytest.fixture
+def role(db_url):
+    """A login role without superuser rights that owns the public schema objects it makes."""
+    name = f"plain_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(db_url, autocommit=True) as conn:
+        conn.execute("DROP TABLE IF EXISTS public.done, public._migrations, public._migrations_log")
+        conn.execute(f"CREATE ROLE {name} LOGIN PASSWORD 'plain'")
+        conn.execute(f"GRANT ALL ON SCHEMA public TO {name}")
+    yield name
+    with psycopg.connect(db_url, autocommit=True) as conn:
+        conn.execute(f"DROP OWNED BY {name} CASCADE")
+        conn.execute(f"DROP ROLE {name}")
+
+
+def _url_of(db_url, role):
+    parts = urlsplit(db_url)
+    return urlunsplit(parts._replace(netloc=f"{role}:plain@{parts.netloc.rsplit('@', 1)[-1]}"))
+
+
+@pytest.mark.parametrize("header", ["", "-- migrate: no-transaction\n"])
+def test_a_setting_that_the_role_cannot_restore_gives_a_warning(
+    tmp_path, monkeypatch, caplog, db_url, pooled, role, header
+):
+    function = f"public.log_{role}"
+    with psycopg.connect(db_url, autocommit=True) as conn:
+        conn.execute(
+            f"CREATE FUNCTION {function}() RETURNS text LANGUAGE sql SECURITY DEFINER "
+            "AS $$ SELECT set_config('log_statement', 'ddl', false) $$"
+        )
+    try:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("MG_DATABASE_URL", _url_of(db_url, role))
+        pooled.append(f"SELECT {function}()")
+        _migration(tmp_path, 1, "CREATE TABLE done (id int);", header)
+        _migration(tmp_path, 2, "INSERT INTO done VALUES (2);", header)
+        core.apply_migrations()
+        assert [m["status"] for m in core.get_migration_status()] == ["applied"] * 2
+        assert len([r for r in caplog.records if "log_statement" in r.getMessage()]) == 1
+    finally:
+        with psycopg.connect(db_url, autocommit=True) as conn:
+            conn.execute(f"DROP FUNCTION {function}()")
+
+
+def test_a_role_without_access_to_pg_settings_can_migrate(tmp_path, monkeypatch, caplog, db_url, pooled, role):
+    with psycopg.connect(db_url, autocommit=True) as conn:
+        conn.execute("REVOKE SELECT ON pg_catalog.pg_settings FROM PUBLIC")
+    try:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("MG_DATABASE_URL", _url_of(db_url, role))
+        for number in (1, 2):
+            _migration(tmp_path, number, f"CREATE TABLE done{number} (id int);")
+        core.apply_migrations()
+        assert [m["status"] for m in core.get_migration_status()] == ["applied"] * 2
+        assert len([r for r in caplog.records if "Cannot read the settings" in r.getMessage()]) == 1
+    finally:
+        with psycopg.connect(db_url, autocommit=True) as conn:
+            conn.execute("GRANT SELECT ON pg_catalog.pg_settings TO PUBLIC")
 
 
 STATE = (

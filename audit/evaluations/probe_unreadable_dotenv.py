@@ -96,6 +96,17 @@ def check(p, expect):
     r = p.mg("apply", env={"MG_ENV": "app"})
     expect("a profile named by the caller is used", r.returncode == 0 and p.relation("app_history._migrations"), r)
     p.mg("down", env={"MG_ENV": "app"})
+    p.write("mg.yaml", "database:\n  conninfo: ${DEV}\nenvs:\n  live:\n    database:\n      conninfo: ${LIVE}\n")
+    dev = {"MG_DATABASE_URL": None, "DEV": p.url}
+    r = p.mg("apply", env={**dev, "LIVE": "postgresql://other.invalid/x"})
+    expect(
+        "a file that may select a profile with another database stops the command",
+        r.returncode == 1 and "MG_ENV" in r.stdout and p.relation("a") is None,
+        r,
+    )
+    r = p.mg("apply", env=dev)
+    expect("a profile that this environment cannot use is no reason to stop", r.returncode == 0 and p.relation("a") == "a", r)
+    p.mg("down", env=dev)
     os.remove(p.path("mg.yaml"))
     os.remove(path)
 
