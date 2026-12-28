@@ -95,29 +95,57 @@ def _env_files(start: str, within_project: bool) -> List[str]:
         directory = parent
 
 
-def load_env_file() -> None:
+def load_env_file() -> List[str]:
     """Load the .env files from the current directory up to the repository root.
 
     The search does not leave a site-packages or dist-packages directory.
     Variables that are set already win, then the nearest file.
+    Returns the files that cannot be read and could have set MG_DATABASE_URL.
     """
     paths = _env_files(os.getcwd(), within_project=True)
+    in_doubt = []
     for path in paths:
-        load_dotenv(path)
+        try:
+            load_dotenv(path)
+        except (OSError, ValueError) as e:
+            if path not in _warned_env_files:
+                text = "it is not UTF-8 text"
+                reason = (
+                    (e.strerror or type(e).__name__) if isinstance(e, OSError) else text
+                )
+                logger.warning(
+                    f"Cannot read {path}: {reason}. Its variables are not used."
+                )
+                _warned_env_files.add(path)
+            if not os.getenv("MG_DATABASE_URL"):
+                in_doubt.append(path)
+                break
 
     package_dir = os.path.dirname(os.path.abspath(__file__))
     for path in _env_files(package_dir, within_project=False)[:1]:
         if path in paths or path in _warned_env_files:
             continue
-        names = sorted(
-            n for n in dotenv_values(path) if n.startswith("MG_") and n not in os.environ
-        )
+        try:
+            values = dotenv_values(path)
+        except (OSError, ValueError):
+            continue
+        names = sorted(n for n in values if n.startswith("MG_") and n not in os.environ)
         if names:
             logger.warning(
                 f"{path} sets {', '.join(names)}, but migretti does not read it: it is "
                 "outside the current project. Releases before 0.11.0 read it."
             )
             _warned_env_files.add(path)
+    return in_doubt
+
+
+def _load_environment() -> None:
+    in_doubt = load_env_file()
+    if in_doubt:
+        raise RuntimeError(
+            f"Cannot read {', '.join(in_doubt)}, which may name the database of this "
+            "project. Make the file readable for this user, or set MG_DATABASE_URL."
+        )
 
 
 def _read_config_file() -> Tuple[Dict[str, Any], _References]:
@@ -195,6 +223,26 @@ def _warn_override(variable: str, env: Optional[str]) -> None:
         _warned_overrides.add((variable, name))
 
 
+def _warn_replaced_keys(
+    file_config: Dict[str, Any], profile: Dict[str, Any], env: Optional[str]
+) -> None:
+    section = profile.get("database")
+    name = _requested_env(env) or "default"
+    if not isinstance(section, dict) or ("database", name) in _warned_overrides:
+        return
+    present = {*section, "conninfo"}
+    present.update(
+        key for variable, key in _DB_VARIABLES.items() if os.getenv(variable)
+    )
+    lost = [str(key) for key in _section(file_config, "database") if key not in present]
+    if lost and "conninfo" not in section:
+        logger.warning(
+            f"envs.{name}.database replaces the top-level 'database' section of "
+            f"{CONFIG_FILENAME}. These keys are not used: {', '.join(sorted(lost))}."
+        )
+        _warned_overrides.add(("database", name))
+
+
 def _parse_lock_id(value: Any, source: str) -> int:
     if isinstance(value, str) and re.fullmatch(r"\s*[+-]?[0-9]+\s*", value):
         value = int(value)
@@ -218,7 +266,7 @@ def load_config(env: Optional[str] = None) -> Dict[str, Any]:
     Precedence: environment variables, then the profile, then the root of mg.yaml.
     Raises RuntimeError if --env or MG_ENV names a profile that does not exist.
     """
-    load_env_file()
+    _load_environment()
     file_config, references = _read_config_file()
     profile = _select_profile(file_config, env)
 
@@ -228,6 +276,8 @@ def load_config(env: Optional[str] = None) -> Dict[str, Any]:
         database: Dict[str, Any] = {"conninfo": url}
     else:
         source = file_config if profile is None else profile
+        if profile is not None:
+            _warn_replaced_keys(file_config, profile, env)
         database = references.bind(_section(source, "database"))
         port = database.get("port")
         if isinstance(port, str) and port.isdigit():
@@ -257,7 +307,7 @@ def load_config(env: Optional[str] = None) -> Dict[str, Any]:
 
 def load_hooks(env: Optional[str] = None) -> Dict[str, Hook]:
     """Return the hooks of one profile, by name. Profile hooks replace root hooks."""
-    load_env_file()
+    _load_environment()
     file_config, references = _read_config_file()
     profile = _select_profile(file_config, env) or {}
 

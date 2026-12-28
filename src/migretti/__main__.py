@@ -24,6 +24,9 @@ from migretti.squash import cmd_squash
 
 logger = get_logger()
 
+EXIT_PENDING = 3
+EXIT_UNFINISHED = 4
+
 
 def positive_int(value: str) -> int:
     try:
@@ -109,6 +112,12 @@ def cmd_status(args: argparse.Namespace) -> None:
         print(f"{status.replace('_', ' ').capitalize()}: {count}")
     if len(with_file) < len(status_list):
         print(f"In the history without a file: {len(status_list) - len(with_file)}")
+    if getattr(args, "check", False):
+        states = {s["status"] for s in status_list}
+        if states - {"applied", "pending"}:
+            sys.exit(EXIT_UNFINISHED)
+        if "pending" in states:
+            sys.exit(EXIT_PENDING)
 
 
 def cmd_list(args: argparse.Namespace) -> None:
@@ -244,6 +253,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser_rollback.set_defaults(func=cmd_rollback)
 
     parser_status = add_command("status", "Show migration status")
+    parser_status.add_argument(
+        "--check",
+        action="store_true",
+        help=(
+            f"Exit with status {EXIT_PENDING} if a migration is pending, and with "
+            f"{EXIT_UNFINISHED} if one did not finish"
+        ),
+    )
     parser_status.set_defaults(func=cmd_status)
 
     parser_list = add_command("list", "List all migrations")

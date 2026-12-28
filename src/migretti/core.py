@@ -291,7 +291,10 @@ def verify_checksums(env: Optional[str] = None) -> bool:
     require_migrations_dir()
     with _reading_history(env) as history:
         if history is None:
-            logger.info("No migration history found; nothing applied yet.")
+            logger.warning(
+                "No migration history found, so nothing was compared. Either no "
+                "migration is applied yet, or the history is in another schema."
+            )
             return True
         records = history.records()
 

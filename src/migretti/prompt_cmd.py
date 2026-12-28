@@ -25,7 +25,7 @@ You are an AI agent using `migretti` (mg) to manage database migrations for a Py
   - *Example*: `mg create add_users_table`
   - *Action*: After running, read the generated file, edit the SQL in `up` and `down` sections.
 - `mg apply`: Apply all pending migrations.
-- `mg status`: Check which migrations are applied/pending.
+- `mg status`: Check which migrations are applied/pending. `mg status --check` exits with 0 if all are applied, 3 if one is pending and 4 if one is unfinished.
 - `mg verify`: Verify checksums of applied migrations against disk.
 
 ### Rollback

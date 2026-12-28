@@ -9,7 +9,12 @@ from psycopg.pq import TransactionStatus
 from migretti.files import Migration
 from migretti.history import APPLIED, FAILED, ROLLING_BACK, RUNNING, History
 from migretti.logging_setup import get_logger
-from migretti.sql_split import has_statements, split_statements, transactional_script
+from migretti.sql_split import (
+    has_statements,
+    refuse_nul,
+    split_statements,
+    transactional_script,
+)
 
 logger = get_logger()
 
@@ -22,9 +27,11 @@ _RESET_SESSION = "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL"
 def section_script(migration: Migration, direction: str) -> str:
     """Return the SQL of one section. Raises ValueError if it cannot run as declared."""
     script = migration.up if direction == UP else migration.down
+    label = f"Migration {migration.path} ({direction})"
     if migration.no_transaction:
+        refuse_nul(script, label)
         return script
-    return transactional_script(script, f"Migration {migration.path} ({direction})")
+    return transactional_script(script, label)
 
 
 def _execute_in_transaction(conn: psycopg.Connection[Any], script: str) -> None:

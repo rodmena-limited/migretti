@@ -4,7 +4,7 @@ import sys
 
 
 def test_version():
-    assert __version__ == "0.11.1"
+    assert __version__ == "0.11.2"
 
 
 def test_main(capsys, monkeypatch):

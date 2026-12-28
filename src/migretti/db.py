@@ -1,5 +1,6 @@
 """Connections and the advisory lock."""
 
+import os
 import re
 import time
 from contextlib import contextmanager
@@ -73,6 +74,8 @@ def get_connection(env: Optional[str] = None) -> psycopg.Connection[Any]:
 
     params.setdefault("connect_timeout", CONNECT_TIMEOUT_SECONDS)
     params.setdefault("application_name", "migretti")
+    if not os.getenv("PGCLIENTENCODING"):
+        params.setdefault("client_encoding", "UTF8")
     params.pop("autocommit", None)
 
     try:

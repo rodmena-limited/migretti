@@ -12,6 +12,7 @@ def check(p, expect):
         expect(f"{name} creates no history", not p.relation("elsewhere._migrations"))
         r = p.mg("list", env=other)
         expect(f"{name}: list shows the migration as applied", "| applied" in r.stdout, r)
+    p.query("CREATE SCHEMA elsewhere")
     p.write("mg.yaml", "history_schema: elsewhere\n")
     r = p.mg("apply")
     expect(

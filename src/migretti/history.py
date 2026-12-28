@@ -8,6 +8,9 @@ import psycopg
 from psycopg import sql
 
 from migretti.files import Migration, calculate_checksum, get_migration_files, read_file
+from migretti.logging_setup import get_logger
+
+logger = get_logger()
 
 TABLE = "_migrations"
 LOG_TABLE = "_migrations_log"
@@ -76,7 +79,17 @@ class History:
         """Locate the history without changing the database."""
         if schema is not None:
             history = cls(conn, schema)
-            return history if history._columns(TABLE) else None
+            if history._columns(TABLE):
+                return history
+            other = None if history._schema_exists() else history._other_history()
+            if other:
+                raise RuntimeError(
+                    f"history_schema in mg.yaml names the schema '{schema}', which does "
+                    f"not exist, but the history in schema '{other}' contains migrations "
+                    f"of this project. Set history_schema to '{other}' to continue that "
+                    f"history. To start a separate one, create the schema '{schema}' first."
+                )
+            return None
 
         first, is_user_schema = _first_schema(conn)
         for name in _schemas_with_history(conn):
@@ -111,8 +124,50 @@ class History:
                     "history_schema in mg.yaml."
                 )
             history = cls(conn, target)
+            other = history._other_history()
+            if other:
+                logger.warning(
+                    f"A new migration history starts in schema '{target}', although the "
+                    f"history in schema '{other}' contains migrations of this project. If "
+                    "they belong together, set history_schema in mg.yaml to "
+                    f"'{other}'."
+                )
         history.ensure_tables()
         return history
+
+    def _other_history(self) -> Optional[str]:
+        """Return another schema whose history has a checksum of a local file.
+
+        Histories that cannot be read at once are left out.
+        """
+        rows = self.conn.execute(
+            """
+            SELECT n.nspname
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relname = %s AND c.relkind IN ('r', 'p')
+              AND n.nspname <> %s AND n.nspname !~ '^pg_'
+              AND has_schema_privilege(n.oid, 'USAGE')
+              AND has_table_privilege(c.oid, 'SELECT')
+            ORDER BY n.nspname
+            """,
+            (TABLE, self.schema),
+        ).fetchall()
+        for (name,) in rows:
+            other = History(self.conn, name)
+            try:
+                with self.conn.transaction(force_rollback=True):
+                    self.conn.execute(
+                        sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE NOWAIT").format(
+                            other.table
+                        )
+                    )
+                    overlap = other._overlap_with_files()
+            except (psycopg.Error, RuntimeError, ValueError):
+                continue
+            if overlap == "content":
+                return str(name)
+        return None
 
     def _columns(self, table: str) -> List[str]:
         rows = self.conn.execute(
@@ -196,11 +251,14 @@ class History:
                     ).format(self.log_table)
                 )
 
-    def _create_schema(self) -> None:
-        exists = self.conn.execute(
+    def _schema_exists(self) -> bool:
+        row = self.conn.execute(
             "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s", (self.schema,)
         ).fetchone()
-        if not exists:
+        return row is not None
+
+    def _create_schema(self) -> None:
+        if not self._schema_exists():
             self.conn.execute(
                 sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema))
             )

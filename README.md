@@ -63,9 +63,13 @@ hooks:
 
 With `MG_DATABASE_URL` set you do not need an `mg.yaml` at all. Percent-encode special characters such as `@`, `/`, `#` or `?` in the password of a URL.
 
-Migretti also reads `.env` files, from the current directory up to the root of the Git repository. Variables that are already set win, then the nearest file. When Migretti runs inside `site-packages` or `dist-packages`, the search ends there.
+Migretti also reads `.env` files, from the current directory up to the root of the Git repository. Variables that are already set win, then the nearest file. Outside a Git repository the search goes up to the root of the file system. When Migretti runs inside `site-packages` or `dist-packages`, the search ends there.
+
+If a `.env` file cannot be read, for example because it belongs to another user, Migretti stops, because the file may name the database. If `MG_DATABASE_URL` is already set, in the environment or in a nearer `.env` file, Migretti logs a warning and continues.
 
 If `--env` or `MG_ENV` names a profile that is missing under `envs:`, Migretti stops with an error.
+
+The `database` section of a profile replaces the top-level one completely. Repeat every key that the profile needs, for example `options` or `sslmode`. Migretti logs a warning that names the keys it no longer uses.
 
 In `mg.yaml`, `${VAR}` inserts the value of an environment variable exactly as it is, including characters that have a meaning in YAML. Migretti stops if a variable of the selected profile is not set. A bare `$` stays as it is, and `$${VAR}` gives the literal text `${VAR}`.
 
@@ -151,13 +155,24 @@ mg list
 
 Migrations that are in the history but have no file are listed as well.
 
+In a deployment script, use the exit status of `mg status --check`:
+
+| Status | Meaning |
+|---|---|
+| 0 | Every file is applied, and no migration is unfinished. |
+| 3 | At least one migration is pending. |
+| 4 | At least one migration failed or was interrupted. |
+| 1 | The state could not be read. |
+
+The line `Pending: 0` alone does not mean that a deployment may go on, because an unfinished migration is counted on a line of its own.
+
 Check that the files of applied migrations have not changed:
 
 ```bash
 mg verify
 ```
 
-The command exits with status 1 if a file has changed or is missing. If you changed a file on purpose, for example a comment, record its new checksum with `mg fix <id> --applied`.
+The command exits with status 1 if a file has changed or is missing. If it finds no history, it logs a warning that nothing was compared and exits with status 0. If you changed a file on purpose, for example a comment, record its new checksum with `mg fix <id> --applied`.
 
 ## 5. ADVANCED FEATURES
 
@@ -242,13 +257,17 @@ Migretti keeps the original files in `migrations/.squash_backup`. It refuses to 
 
 ### 5.6. Production Safety
 
-For environments named `prod`, `production` or `live`, Migretti asks for confirmation before `apply`, `up`, `rollback`, `down`, `fix`, `seed` and dry runs. Pass `--yes` to skip the question. Always pass it in CI. Migretti runs nothing without an answer, but without `--yes` it reads the answer from the standard input. It stops with an error if the input is closed or empty, and waits if the input stays open. If you answer "no", the exit status is 1.
+For environments named `prod`, `production` or `live`, Migretti asks for confirmation before `apply`, `up`, `rollback`, `down`, `fix`, `seed` and dry runs. Pass `--yes` to skip the question, and always do so in CI.
+
+Without `--yes` Migretti reads the answer from the standard input. In a terminal it waits until you answer. Without a terminal it stops with an error if the input is empty or closed, or if no answer arrives within 60 seconds. In each of these cases, and if you answer "no", nothing runs and the exit status is 1.
+
+Migretti recognises production only by the name of the environment. It does not look at the host or the database. If the connection comes from `MG_DATABASE_URL` and no environment is selected, `mg down` and `mg rollback 1` run without a question. To be asked, add a profile named `production` to `mg.yaml` and select it with `--env` or `MG_ENV`. The connection can still come from `MG_DATABASE_URL`.
 
 ### 5.7. Concurrency Control
 
-A PostgreSQL advisory lock allows one Migretti process at a time per database. A second process waits, logs that it is waiting, and then continues with the state that the first one left.
+A PostgreSQL advisory lock allows one Migretti process at a time per database. A second process waits, logs that it is waiting, and then continues with the state that the first one left. It waits without a limit. If your deployment needs one, run Migretti under `timeout`.
 
-The lock belongs to the database session. Connect directly to PostgreSQL or through a pooler in session mode. Transaction pooling, for example `pool_mode = transaction` in PgBouncer, does not work.
+The lock belongs to the database session. Connect directly to PostgreSQL or through a pooler in session mode. Do not use transaction pooling, for example `pool_mode = transaction` in PgBouncer. The lock does not protect there: two processes can run at the same time, and others can wait forever.
 
 `status`, `list`, `head` and `verify` only read. They work with a read-only database user and do not wait for the lock.
 
@@ -265,6 +284,10 @@ history_schema: public
 The setting also works when the connection comes from `MG_DATABASE_URL`. There is no environment variable for it, because a variable would also reach other tools that run Migretti for their own tables.
 
 Set it if several projects or tenants share a database, or if a migration creates a schema that comes first in the `search_path`. Otherwise Migretti would start a second, empty history in that schema and run your migrations again. To prevent this, it stops when it finds the history of your migrations in a later schema of the `search_path`, and the error names this setting. When the new schema is the one named after the database user and the recorded checksums match your files, Migretti continues with the existing history.
+
+If `history_schema` names a schema that does not exist, Migretti creates it for a new project. If another schema already has the history of your migrations, Migretti stops, because the name is probably mistyped. For a separate history, for example for another tenant, create the schema first.
+
+Migretti also logs a warning when it starts a new history in an existing schema while another one lists the same migrations. Check the `search_path` when you see it. A migration that changes the `search_path` of the database user has this effect on the next run.
 
 ### 5.9. Logging
 
@@ -291,6 +314,32 @@ The functions read `mg.yaml` and `migrations/` in the current directory and rais
 
 The functions read `.env` files each time they load the configuration. If your program must not use the profile of the surrounding project, set `MG_ENV=default`. Removing `MG_ENV` is not enough, because a `.env` file can set it again.
 
+Other programs import the names below. They stay, and so do their parameters:
+
+| Module | Names |
+|---|---|
+| `migretti.core` | `apply_migrations`, `rollback_migrations`, `fix_migration`, `verify_checksums`, `get_migration_status`, `get_head`, `get_migration_files`, `parse_migration_sql`, `calculate_checksum`, `ensure_schema`, `tracking_tables_exist`, `get_applied_migrations`, `get_applied_migrations_details`, `check_failed_migrations` |
+| `migretti.db` | `get_connection`, `get_lock_id`, `advisory_lock` |
+| `migretti.files` | `get_migration_files`, `load_migration` |
+| `migretti.runner` | `section_script`, `UP`, `DOWN` |
+| `migretti.sql_split` | `has_statements`, `split_statements` |
+| `migretti.hooks` | `execute_hook` |
+| `migretti.__main__` | `main` |
+
+To check in CI that Migretti will accept a file, without a database:
+
+```python
+from migretti.files import get_migration_files, load_migration
+from migretti.runner import DOWN, UP, section_script
+
+for entry in get_migration_files():
+    migration = load_migration(entry)
+    section_script(migration, UP)
+    section_script(migration, DOWN)
+```
+
+This raises `ValueError` for a file that Migretti would refuse. It does not check whether the SQL is valid.
+
 ## 7. UPGRADING TO 0.11
 
 The history tables of releases 0.9 and 0.10 stay valid, and applied migrations do not run again. Install 0.11 on all machines that share a database before you use it. Release 0.10 does not know the status `running` and would not stop at a migration that was interrupted.
@@ -299,10 +348,11 @@ Check these points before you upgrade:
 
 - **libpq.** Releases up to 0.9.4 installed a copy of `libpq` with `psycopg[binary]`. Now the system must provide it.
 - **sqlparse.** Migretti no longer installs `sqlparse`. If your own code imports it, add it to the dependencies of your project.
-- **`.env`.** Migretti no longer reads a `.env` file outside your repository. Earlier releases looked above the directory where the package is installed. If such a file contains `MG_` variables, Migretti names it in a warning. The `.env` files of your own repository are now always read, so check whether one of them sets `MG_DATABASE_URL`, because that variable wins over `mg.yaml`.
+- **`.env`.** Migretti no longer reads a `.env` file outside your repository. Earlier releases looked above the directory where the package is installed. If such a file contains `MG_` variables, Migretti names it in a warning. The `.env` files of your own repository are now always read, so check whether one of them sets `MG_DATABASE_URL`, because that variable wins over `mg.yaml`. In 0.11.0 and 0.11.1 a `.env` file that cannot be read stopped every command.
 - **Transaction commands.** A migration or seed with `COMMIT`, `ROLLBACK` or `PREPARE TRANSACTION` inside is refused. Earlier releases ran it and could leave it half applied. Savepoints still work. This concerns migrations that you still have to apply, the files from which you build a new database, and the `down` SQL of a rollback.
 - **Session settings.** A `SET` in one migration no longer affects the ones after it. If your migrations rely on that, a new database will differ from your existing ones. Put the `SET` into the files that need it, or into the connection string.
 - **Markers.** A misspelled `-- migrate:` line is an error, and so is a second `up` or `down` marker after a section that contains SQL. Earlier releases ignored both. A repeated marker after an empty section is accepted from 0.11.1 on.
+- **NUL characters.** SQL that contains a NUL character is refused. Earlier releases ran only the part before it and recorded the whole migration as applied.
 - **Exit status.** A missing `migrations/` directory and a declined confirmation now give status 1.
 - **Configuration.** An unknown hook name or an invalid `lock_id` is an error. Earlier releases ignored the hook and used the default lock.
 
