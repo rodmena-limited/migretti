@@ -1,7 +1,7 @@
 # #33: Accept a repeated marker after an empty section
 
 - Ticket: issuedb #33
-- Status: in-progress
+- Status: closed 2026-12-28
 
 ## EARS SPEC
 
